@@ -14,6 +14,10 @@ Usage (Windows, from this folder):
     python apply_bot.py run --limit 2 --dry-run   # test: goes through everything but does NOT press Submit
     python apply_bot.py run --limit 20   # real run
 
+Retryable stalls are revisited up to three times after the rest of the batch;
+use --revisit-attempts N to change that. Applicant-only answers, consent and
+CAPTCHAs remain open for the applicant instead of being guessed or bypassed.
+
 Password is never stored in this file: set APPLY_PASSWORD env var or type it when asked.
 """
 import argparse, getpass, html, json, os, re, socket, subprocess, sys, time, urllib.request
@@ -53,6 +57,7 @@ RESUME_RULES = [
 ]
 
 MAX_FORM_STEPS = 25        # max "continue" pages per application
+MAX_REVISITS = 3            # retries after the initial attempt, after other jobs get a turn
 OTP_SENDERS = {
     "icfcjb.fa.ocs.oraclecloud.com": "noreply@honeywellaerospace.com",
     "ejko.fa.us2.oraclecloud.com": "ejko.fa.sender.2@workflow.mail.us2.cloud.oracle.com",
@@ -62,6 +67,17 @@ OTP_SENDERS = {
 STATE_FILE = Path("applied.json")
 RUN_LOG = Path("application-run.log")
 DEBUG_DIR = Path("debug")
+REVISITABLE_STATUSES = {
+    "autofill_timeout", "autofill_unavailable", "continue_disabled",
+    "continue_no_progress", "custom_resume_not_ready", "custom_resume_unavailable",
+    "no_apply_now", "no_jobright_panel", "portal_error", "portal_outage",
+    "session_keepalive_required", "stuck", "submit_disabled",
+}
+RECHECK_IN_PLACE_STATUSES = {
+    "autofill_timeout", "continue_disabled", "continue_no_progress",
+    "portal_error", "portal_outage", "session_keepalive_required", "stuck",
+    "submit_disabled",
+}
 # ----------------------------------------------------------------------------
 
 
@@ -1175,11 +1191,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["setup", "list", "run"])
     ap.add_argument("--limit", type=int, default=10)
+    ap.add_argument("--revisit-attempts", type=int, default=MAX_REVISITS,
+                    help="revisit retryable stalled jobs this many times after the first attempt (default: 3)")
     ap.add_argument("--recent", action="store_true", help="only unattempted listings marked 0d or 1d")
     ap.add_argument("--url", help="run one exact listing URL, including a previously failed attempt")
     ap.add_argument("--queue", help="retry listings from a saved JSON queue; skip confirmed or uncertain submissions")
     ap.add_argument("--dry-run", action="store_true", help="do everything except press Submit")
     args = ap.parse_args()
+    if args.revisit_attempts < 0:
+        ap.error("--revisit-attempts must be zero or greater")
 
     if args.mode == "setup":
         launch_chrome(debug=False)
@@ -1257,62 +1277,89 @@ def main():
 
         list_page = ensure_list_page(list_page)
 
-        for n, job in enumerate(todo[:args.limit], 1):
-            print(f"\n[{n}/{min(args.limit, len(todo))}] {job['company']} - {job['title']}")
-            tabs = []
-            try:
-                list_page = ensure_list_page(list_page)
-                status, tabs = process_job(ctx, list_page, job, password, args.dry_run)
-            except Exception as e:
-                status = f"error: {e}"
-                snap(list_page, "exception")
-            print(f"    => {status}")
-            open_tab_reasons = {
-                "captcha_required": "CAPTCHA requires your input; application left open without retrying the challenge.",
-                "portal_error": "Employer returned a server error; completed fields remain in the open tab.",
-                "availability_required": "Autofill used a start date after the internship year; actual availability is required.",
-                "custom_resume_recheck_required": "UKG account completed; employer application needs its own custom resume association before continuing.",
-                "account_profile_required": "UKG needs profile details and privacy consent before creating the account.",
-                "portal_access_denied": "The employer portal denied access after authentication.",
-                "portal_outage": "The employer portal reports a planned outage.",
-                "continue_disabled": "The employer Continue button is disabled; see validation details above.",
-                "continue_no_progress": "Continue was clicked but the form did not advance; see validation details above.",
-                "validation_required": "The employer displayed validation errors after Submit; submission is not confirmed.",
-                "no_jobright_panel": "Jobright could not complete the resume flow. See the most recent Jobright debug capture.",
-                "custom_resume_not_ready": "Jobright did not show the completed resume handoff. The employer application was not advanced.",
-                "custom_resume_unavailable": "Apply was opened, but Jobright still could not generate the required custom resume.",
-                "no_apply_now": "The bot could not open the employer application form.",
-                "policy_review_required": "The employer requires a policy or privacy choice.",
-                "consent_required": "A required legal or privacy checkbox needs the applicant's acknowledgment.",
-                "email_verification_required": "The employer verification code could not be matched or accepted.",
-                "google_sign_in_required": "Google sign-in did not return to the employer portal.",
-                "autofill_unavailable": "Jobright's Autofill button was unavailable.",
-                "autofill_timeout": "Jobright still showed Autofilling when the wait expired.",
-                "required_answers_needed": "Required fields remained blank after one Autofill retry.",
-                "session_keepalive_required": "The employer session needs manual reactivation.",
-                "submit_disabled": "The employer's Submit button was disabled.",
-                "stuck": "The form offered no usable Continue or Submit control.",
-                "applied?": "Submit was clicked, but the employer did not display a confirmation.",
-            }
-            if status not in ("applied", "already_applied", "dry_run"):
-                print(f"    Left any opened application tabs available. {open_tab_reasons.get(status, 'The run encountered the error shown above.')}")
-            if not args.dry_run:
-                state = load_state()
-                state[job["url"]] = dict(status=status, company=job["company"], title=job["title"])
-                save_state(state)
-            if status == "autofill_timeout":
-                print("Batch paused while Jobright is still autofilling.")
+        open_tab_reasons = {
+            "captcha_required": "CAPTCHA requires your input; application left open without retrying the challenge.",
+            "portal_error": "Employer returned a server error; completed fields remain in the open tab.",
+            "availability_required": "Autofill used a start date after the internship year; actual availability is required.",
+            "custom_resume_recheck_required": "UKG account completed; employer application needs its own custom resume association before continuing.",
+            "account_profile_required": "UKG needs profile details and privacy consent before creating the account.",
+            "portal_access_denied": "The employer portal denied access after authentication.",
+            "portal_outage": "The employer portal reports a planned outage.",
+            "continue_disabled": "The employer Continue button is disabled; see validation details above.",
+            "continue_no_progress": "Continue was clicked but the form did not advance; see validation details above.",
+            "validation_required": "The employer displayed validation errors after Submit; submission is not confirmed.",
+            "no_jobright_panel": "Jobright could not complete the resume flow. See the most recent Jobright debug capture.",
+            "custom_resume_not_ready": "Jobright did not show the completed resume handoff. The employer application was not advanced.",
+            "custom_resume_unavailable": "Apply was opened, but Jobright still could not generate the required custom resume.",
+            "no_apply_now": "The bot could not open the employer application form.",
+            "policy_review_required": "The employer requires a policy or privacy choice.",
+            "consent_required": "A required legal or privacy checkbox needs the applicant's acknowledgment.",
+            "email_verification_required": "The employer verification code could not be matched or accepted.",
+            "google_sign_in_required": "Google sign-in did not return to the employer portal.",
+            "autofill_unavailable": "Jobright's Autofill button was unavailable.",
+            "autofill_timeout": "Jobright still showed Autofilling when the wait expired.",
+            "required_answers_needed": "Required fields remained blank after one Autofill retry.",
+            "session_keepalive_required": "The employer session needs manual reactivation.",
+            "submit_disabled": "The employer's Submit button was disabled.",
+            "stuck": "The form offered no usable Continue or Submit control.",
+            "applied?": "Submit was clicked, but the employer did not display a confirmation.",
+        }
+        batch = todo[:args.limit]
+        tabs_by_url = {}
+        last_status_by_url = {}
+        for revisit in range(args.revisit_attempts + 1):
+            if not batch:
                 break
-
-            list_page = ensure_list_page(list_page)
-            if not args.dry_run and status == "applied":
-                click(list_page, r"yes,? i applied|^yes$", timeout=4, label="Yes, I applied")
-            if status in ("applied", "dry_run"):   # leave unconfirmed tabs open for review
-                for t in tabs:
-                    try:
-                        t.close()
-                    except Exception:
-                        pass
+            retry_batch = []
+            print(f"\n=== Pass {revisit + 1}: {len(batch)} application(s) ===")
+            for n, job in enumerate(batch, 1):
+                attempt = revisit + 1
+                print(f"\n[{n}/{len(batch)}] {job['company']} - {job['title']} (attempt {attempt}/{args.revisit_attempts + 1})")
+                tabs = tabs_by_url.get(job["url"], [])
+                prior_status = last_status_by_url.get(job["url"])
+                try:
+                    list_page = ensure_list_page(list_page)
+                    employer_page = next((t for t in tabs if not t.is_closed()
+                                          and urlsplit(t.url).hostname not in {
+                                              "github.com", "raw.githubusercontent.com", "jobright.ai",
+                                              "mail.google.com", "accounts.google.com"}), None)
+                    if prior_status in RECHECK_IN_PLACE_STATUSES and employer_page:
+                        print("    Rechecking the existing employer page before continuing")
+                        employer_page.bring_to_front()
+                        employer_page.wait_for_timeout(1200)
+                        status = application_loop(ctx, employer_page, password, args.dry_run)
+                        tabs = list(dict.fromkeys([employer_page, *tabs]))
+                    else:
+                        status, tabs = process_job(ctx, list_page, job, password, args.dry_run)
+                except Exception as e:
+                    status = f"error: {e}"
+                    snap(list_page, "exception")
+                print(f"    => {status}")
+                tabs_by_url[job["url"]] = tabs
+                last_status_by_url[job["url"]] = status
+                will_revisit = status in REVISITABLE_STATUSES and revisit < args.revisit_attempts
+                if status not in ("applied", "already_applied", "dry_run"):
+                    suffix = f" Will revisit after the other applications (attempt {attempt}/{args.revisit_attempts + 1})." if will_revisit else ""
+                    print(f"    Left any opened application tabs available. {open_tab_reasons.get(status, 'The run encountered the error shown above.')}{suffix}")
+                if not args.dry_run:
+                    state = load_state()
+                    state[job["url"]] = dict(status="retry_pending" if will_revisit else status,
+                                              last_status=status, company=job["company"],
+                                              title=job["title"], revisit_attempts=attempt)
+                    save_state(state)
+                if will_revisit:
+                    retry_batch.append(job)
+                    continue
+                if status == "applied":
+                    list_page = ensure_list_page(list_page)
+                    if not args.dry_run:
+                        click(list_page, r"yes,? i applied|^yes$", timeout=4, label="Yes, I applied")
+                    for t in tabs:
+                        try:
+                            t.close()
+                        except Exception:
+                            pass
+            batch = retry_batch
         print("\nDone. Results in applied.json, screenshots of failures in ./debug/")
 
 
