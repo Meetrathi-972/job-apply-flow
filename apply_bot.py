@@ -269,13 +269,13 @@ def select_base_resume(tab, job):
         raise RuntimeError("Set resume_prefix in candidate.json to match your Jobright resume names")
     filename = f"{RESUME_PREFIX}{track}_SkillBank"
     selector = tab.locator(".ant-select-selector:visible").filter(has_text="Your resume")
-    selector.wait_for(state="visible", timeout=15000)
+    selector.wait_for(state="visible", timeout=45000)
     if filename not in selector.inner_text():
         option = tab.locator(".ant-select-item-option:visible").filter(has_text=filename)
         if not option.is_visible():
             selector.click(timeout=5000)
         option.click(timeout=5000)
-    selector.filter(has_text=filename).wait_for(state="visible", timeout=10000)
+    selector.filter(has_text=filename).wait_for(state="visible", timeout=30000)
     print(f"    Selected base resume: {filename}")
 
 
@@ -320,6 +320,23 @@ def save_jobright_editor(tab, timeout=12):
 def jobright_generate_button(tab):
     """Make the add/save/retry path explicit before giving up on Jobright."""
     failed = r"failed to analyze job"
+
+    def wait_for_generate(timeout=45):
+        deadline = time.monotonic() + timeout
+        editor_saved = False
+        while time.monotonic() < deadline:
+            editor_open = jobright_editor_open(tab)
+            if editor_open and not editor_saved:
+                editor_saved = save_jobright_editor(tab, timeout=2)
+            elif not editor_open:
+                editor_saved = False
+            generate = find(tab, r"generate custom resume", timeout=0,
+                            roles=("button", "link"), match_text=True)
+            if generate:
+                return generate
+            tab.wait_for_timeout(400)
+        return None
+
     for attempt in range(2):
         if has_text(tab, failed, timeout=0):
             if attempt:
@@ -336,15 +353,16 @@ def jobright_generate_button(tab):
         if add_prompt:
             click(tab, r"^\s*add this job\s*$", timeout=1,
                   label="Add This Job")
-            tab.wait_for_timeout(700)
+            generate = wait_for_generate(timeout=45)
+            if generate:
+                return generate
 
         editor = jobright_editor_open(tab)
         if editor:
             if not save_jobright_editor(tab):
                 snap(tab, "jobright_save_missing")
                 return None
-            generate = find(tab, r"generate custom resume", timeout=45,
-                            roles=("button", "link"), match_text=True)
+            generate = wait_for_generate(timeout=45)
             if generate:
                 return generate
 
@@ -361,12 +379,7 @@ def jobright_generate_button(tab):
             added = click(tab, r"add this job in one click", timeout=2,
                           label="Add This Job")
         if added:
-            if jobright_editor_open(tab):
-                if not save_jobright_editor(tab, timeout=15):
-                    snap(tab, "jobright_save_missing")
-                    return None
-            generate = find(tab, r"generate custom resume", timeout=45,
-                            roles=("button", "link"), match_text=True)
+            generate = wait_for_generate(timeout=45)
             if generate:
                 return generate
 
@@ -460,6 +473,11 @@ def account_step(ctx, page, password):
     sign_in = find(page, r"^\s*(?:sign in|log in)\s*$",
                    timeout=0, roles=("button",), match_text=False)
     if create:
+        terms = page.get_by_role("checkbox", name=re.compile(
+            r"read and consent to (?:the )?terms and conditions", re.I))
+        if terms.count() and not terms.first.is_checked():
+            print("    Account creation requires the applicant to read and accept terms; leaving it unchecked")
+            return False
         for sel in ("input[type=email]", "input[name*=mail i]", "input[autocomplete=username]"):
             f = page.locator(sel).first
             if f.count() and f.is_visible():
@@ -767,10 +785,12 @@ def application_outcome(page):
     for frame in page.frames:
         if re.search(r'hcaptcha|recaptcha', frame.url):
             try:
-                if frame.frame_element().is_visible() and re.search(
-                        r'please click|select all|verify you are|please try again',
-                        frame.locator('body').inner_text(), re.I):
-                    return 'captcha_required'
+                if frame.frame_element().is_visible():
+                    frame_text = frame.locator('body').inner_text()
+                    if (re.search(r'please click|select all|verify you are|please try again|i[’\']?m not a robot',
+                                  frame_text, re.I)
+                            or re.search(r'confirm.{0,30}not a robot|captcha|recaptcha', content, re.I)):
+                        return 'captcha_required'
             except Exception:
                 pass
     return None
@@ -902,7 +922,9 @@ def form_signature(page):
                 "els => els.map(e => (e.innerText || e.getAttribute('aria-label') || '').trim().slice(0,180))"))
         except Exception:
             pass
-    return (page.url, json.dumps(shapes), tuple(form_errors(page)))
+    # Validation text can change when a Continue click is rejected. Do not
+    # treat a newly displayed error as a new form step.
+    return (page.url, json.dumps(shapes))
 
 
 def inconsistent_start_date(page):
@@ -930,6 +952,25 @@ def application_loop(ctx, page, password, dry_run):
         print(f"    {page.title()} | Application form step {step + 1}: checking sign-in and Autofill", flush=True)
         outcome = application_outcome(page)
         if outcome:
+            if outcome == "captcha_required":
+                # Let the employer validate the current form once. If the
+                # challenge was already completed or was a stale indicator,
+                # this may proceed; an unresolved CAPTCHA remains for the user.
+                submit = find(page, r"^\s*(submit|submit (?:your )?application)\s*$",
+                              timeout=0, roles=("button",), match_text=False)
+                if submit and submit.is_enabled() and not dry_run:
+                    print("    CAPTCHA indicator present; trying the enabled employer Submit once to recheck it")
+                    page.bring_to_front()
+                    clear_jobright_intercept(page)
+                    submit.click(timeout=8000)
+                    deadline = time.monotonic() + 12
+                    while time.monotonic() < deadline:
+                        confirmed = application_outcome(page)
+                        if confirmed and confirmed != "captcha_required":
+                            return confirmed
+                        if confirmed == "captcha_required":
+                            break
+                        page.wait_for_timeout(500)
             return outcome
         if has_text(page, r"are you still with us|session will (?:end|expire)", timeout=0):
             if click(page, r"^\s*continue working\s*$", timeout=5,
@@ -955,7 +996,8 @@ def application_loop(ctx, page, password, dry_run):
         verified = complete_email_verification(ctx, page)
         if verified is False:
             return "email_verification_required"
-        account_step(ctx, page, password)
+        if account_step(ctx, page, password) is False:
+            return "consent_required"
         if has_text(page, r"^please review before continuing$", timeout=1):
             print("    employer privacy and interview policy review required")
             return "policy_review_required"
@@ -1004,9 +1046,34 @@ def application_loop(ctx, page, password, dry_run):
                 apply_confirmed_answers(page)
                 missing = missing_required_fields(page)
         if missing:
-            print("    Required answers still missing; leaving this application open:", missing)
-            snap(page, "required_answers_needed")
-            return "required_answers_needed"
+            # Probe a usable Continue button before concluding the fields are
+            # truly blocking. Some portals permit optional-looking required
+            # controls or update validation only after the first attempt.
+            forward_probe = find(page, r"^\s*(?:save (?:and|&) )?(?:continue(?: to the next page)?|next)\s*$",
+                                 timeout=2, roles=("button", "link"), match_text=False)
+            if forward_probe and forward_probe.is_enabled():
+                print("    Required fields still look blank after Autofill; trying Continue once before classifying them:", missing)
+                before_probe = form_signature(page)
+                page.bring_to_front()
+                clear_jobright_intercept(page)
+                forward_probe.click(timeout=8000)
+                deadline = time.monotonic() + 12
+                while time.monotonic() < deadline and form_signature(page) == before_probe:
+                    page.wait_for_timeout(500)
+                probe_outcome = application_outcome(page)
+                if probe_outcome == "captcha_required":
+                    print("    Employer displayed a CAPTCHA after Continue; leaving the challenge open")
+                    snap(page, "captcha_required")
+                    return "captcha_required"
+                if form_signature(page) != before_probe:
+                    print("    Continue advanced despite the initial missing-field check")
+                    continue
+                missing = missing_required_fields(page)
+                print("    Continue did not advance; employer validation:", form_errors(page))
+            if missing:
+                print("    Required answers remain missing after the Continue probe; leaving this application open:", missing)
+                snap(page, "required_answers_needed")
+                return "required_answers_needed"
 
         if required_consent_missing(page):
             print("    Required legal/privacy consent is unchecked; leaving it for the applicant")
