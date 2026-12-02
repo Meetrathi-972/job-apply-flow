@@ -307,6 +307,24 @@ def jobright_editor_open(tab):
         return False
 
 
+def dismiss_jobright_survey(tab):
+    """Close Jobright's optional survey modal when it blocks the resume handoff."""
+    try:
+        survey = tab.locator(".ant-modal-wrap:visible").filter(
+            has_text=re.compile(r"make turbo even better|take 2 minutes to share your thoughts", re.I))
+        if not survey.count():
+            return False
+        close_button = survey.get_by_role("button", name=re.compile(r"^close$", re.I))
+        if close_button.count() and close_button.first.is_visible():
+            close_button.first.click(timeout=3000)
+            tab.wait_for_timeout(250)
+            print("    Dismissed optional Jobright survey modal")
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def save_jobright_editor(tab, timeout=12):
     """Save Jobright's parsed listing editor when its review panel is open."""
     save_button = find(tab, r"^\s*save\s*$", timeout=timeout,
@@ -1235,7 +1253,14 @@ def process_job(ctx, list_page, job, password, dry_run):
 
     print("    Opening the employer application form")
     try:
-        if click(resume_tab, r"^continue to autofill$", timeout=90):
+        dismiss_jobright_survey(resume_tab)
+        continued = click(resume_tab, r"^continue to autofill$", timeout=15,
+                          label="Continue to Autofill")
+        if not continued:
+            dismiss_jobright_survey(resume_tab)
+            continued = click(resume_tab, r"^continue to autofill$", timeout=15,
+                              label="Continue to Autofill retry")
+        if continued:
             on_form = find(apply_tab, r"^submit application$", timeout=3,
                            roles=("button",), match_text=False)
             if not apply_tab_preopened and not on_form:
