@@ -309,19 +309,20 @@ def jobright_editor_open(tab):
 
 def dismiss_jobright_survey(tab):
     """Close Jobright's optional survey modal when it blocks the resume handoff."""
-    try:
-        survey = tab.locator(".ant-modal-wrap:visible").filter(
-            has_text=re.compile(r"make turbo even better|take 2 minutes to share your thoughts", re.I))
-        if not survey.count():
-            return False
-        close_button = survey.get_by_role("button", name=re.compile(r"^close$", re.I))
-        if close_button.count() and close_button.first.is_visible():
-            close_button.first.click(timeout=3000)
-            tab.wait_for_timeout(250)
-            print("    Dismissed optional Jobright survey modal")
-            return True
-    except Exception:
-        pass
+    for frame in tab.frames:
+        try:
+            survey = frame.locator(".ant-modal-wrap:visible").filter(
+                has_text=re.compile(r"make turbo even better|take 2 minutes to share your thoughts", re.I))
+            if not survey.count():
+                continue
+            close_button = survey.get_by_role("button", name=re.compile(r"^close$", re.I))
+            if close_button.count() and close_button.first.is_visible():
+                close_button.first.click(timeout=3000)
+                tab.wait_for_timeout(250)
+                print("    Dismissed optional Jobright survey modal")
+                return True
+        except Exception:
+            continue
     return False
 
 
