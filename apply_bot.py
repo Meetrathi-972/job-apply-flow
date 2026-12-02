@@ -1351,9 +1351,29 @@ def main():
             ap.error('--queue cannot be combined with --url or --recent')
         live = {j['url']: j for j in jobs}
         todo = []
+        held = 0
         for job in json.loads(Path(args.queue).read_text(encoding='utf-8')):
-            if job['url'] in live and state.get(job['url'], {}).get('status') not in ('applied', 'already_applied', 'applied?'):
+            if job['url'] not in live:
+                continue
+            record = state.get(job['url'], {})
+            status = record.get('status')
+            last_status = record.get('last_status', status)
+            if status in ('applied', 'already_applied', 'applied?'):
+                held += 1
+                continue
+            if status == 'retry_pending':
+                retryable = (last_status in REVISITABLE_STATUSES
+                             or retryable_autofill_intercept(last_status))
+            else:
+                retryable = status is None or status in REVISITABLE_STATUSES or retryable_autofill_intercept(status)
+            if retryable:
                 todo.append(live[job['url']])
+            else:
+                # Do not restart applications that reached applicant answers,
+                # legal acknowledgments, CAPTCHA, validation, or uncertain Submit.
+                held += 1
+        if held:
+            print(f"    Holding {held} confirmed, uncertain, CAPTCHA, consent, or answer-blocked listing(s) from the queue")
     print(f"{len(jobs)} open jobs found, {len(todo)} not yet processed")
     if args.mode == "list":
         for j in todo[:50]:
