@@ -78,6 +78,13 @@ RECHECK_IN_PLACE_STATUSES = {
     "portal_error", "portal_outage", "session_keepalive_required", "stuck",
     "submit_disabled",
 }
+
+
+def retryable_autofill_intercept(status):
+    """Recognize Jobright's progress overlay blocking an Autofill retry."""
+    lowered = str(status).casefold()
+    return (lowered.startswith("error:") and "autofill" in lowered
+            and "intercepts pointer events" in lowered)
 # ----------------------------------------------------------------------------
 
 
@@ -1036,10 +1043,30 @@ def application_loop(ctx, page, password, dry_run):
             print("    Required fields remain blank after Autofill; retrying once:", missing)
             page.bring_to_front()
             clear_jobright_intercept(page)
+            for frame in page.frames:
+                expanded = frame.locator('.job-profile-completion-section--open .application-dashboard-title:visible')
+                if expanded.count():
+                    expanded.first.click(timeout=5000)
+                    page.wait_for_timeout(250)
+                    print("    Collapsed Jobright progress panel before Autofill retry")
             autofill_retry = find(page, r'^\s*(?:account creation & )?autofill\s*$',
                                   timeout=2, roles=('button',), match_text=False)
             if autofill_retry and autofill_retry.is_enabled():
-                autofill_retry.click(timeout=8000)
+                try:
+                    autofill_retry.click(timeout=8000)
+                except Exception as error:
+                    if "intercepts pointer events" not in str(error).casefold():
+                        raise
+                    for frame in page.frames:
+                        expanded = frame.locator('.job-profile-completion-section--open .application-dashboard-title:visible')
+                        if expanded.count():
+                            expanded.first.click(timeout=5000)
+                    clear_jobright_intercept(page)
+                    autofill_retry = find(page, r'^\s*(?:account creation & )?autofill\s*$',
+                                          timeout=2, roles=('button',), match_text=False)
+                    if not autofill_retry or not autofill_retry.is_enabled():
+                        return "autofill_unavailable"
+                    autofill_retry.click(timeout=8000)
                 print("    clicked: Autofill retry", flush=True)
                 if not wait_for_autofill(page):
                     return "autofill_timeout"
@@ -1390,7 +1417,8 @@ def main():
                                           and urlsplit(t.url).hostname not in {
                                               "github.com", "raw.githubusercontent.com", "jobright.ai",
                                               "mail.google.com", "accounts.google.com"}), None)
-                    if prior_status in RECHECK_IN_PLACE_STATUSES and employer_page:
+                    if (prior_status in RECHECK_IN_PLACE_STATUSES
+                            or retryable_autofill_intercept(prior_status)) and employer_page:
                         print("    Rechecking the existing employer page before continuing")
                         employer_page.bring_to_front()
                         employer_page.wait_for_timeout(1200)
@@ -1404,7 +1432,7 @@ def main():
                 print(f"    => {status}")
                 tabs_by_url[job["url"]] = tabs
                 last_status_by_url[job["url"]] = status
-                will_revisit = status in REVISITABLE_STATUSES and revisit < args.revisit_attempts
+                will_revisit = (status in REVISITABLE_STATUSES or retryable_autofill_intercept(status)) and revisit < args.revisit_attempts
                 if status not in ("applied", "already_applied", "dry_run"):
                     suffix = f" Will revisit after the other applications (attempt {attempt}/{args.revisit_attempts + 1})." if will_revisit else ""
                     print(f"    Left any opened application tabs available. {open_tab_reasons.get(status, 'The run encountered the error shown above.')}{suffix}")
