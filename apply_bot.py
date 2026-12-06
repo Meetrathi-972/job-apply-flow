@@ -21,6 +21,7 @@ CAPTCHAs remain open for the applicant instead of being guessed or bypassed.
 Password is never stored in this file: set APPLY_PASSWORD env var or type it when asked.
 """
 import argparse, getpass, html, json, os, re, socket, subprocess, sys, time, urllib.request
+from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -71,7 +72,7 @@ REVISITABLE_STATUSES = {
     "autofill_timeout", "autofill_unavailable", "continue_disabled",
     "continue_no_progress", "custom_resume_not_ready", "custom_resume_unavailable",
     "no_apply_now", "no_jobright_panel", "portal_error", "portal_outage",
-    "session_keepalive_required", "stuck", "submit_disabled",
+    "required_answers_needed", "session_keepalive_required", "stuck", "submit_disabled",
 }
 RECHECK_IN_PLACE_STATUSES = {
     "autofill_timeout", "continue_disabled", "continue_no_progress",
@@ -85,6 +86,27 @@ def retryable_autofill_intercept(status):
     lowered = str(status).casefold()
     return (lowered.startswith("error:") and "autofill" in lowered
             and "intercepts pointer events" in lowered)
+
+
+def retryable_transient_error(status):
+    """Retry browser/extension timing failures instead of treating them as final."""
+    lowered = str(status).casefold()
+    return lowered.startswith("error:") and any(token in lowered for token in (
+        "timeout", "frame was detached", "target page, context or browser has been closed",
+        "intercepts pointer events", "failed to open a new tab", "target.createtarget",
+    ))
+
+
+def needs_work_authorization_review(job):
+    """Hold listings explicitly located outside the candidate's confirmed U.S. work scope."""
+    location = str(job.get("location", "")).casefold()
+    canada = any(marker in location for marker in (
+        "canada", "toronto, on", "montreal, qc", "vancouver, bc", "calgary, ab",
+    ))
+    uk = bool(re.search(
+        r"\b(?:uk|united kingdom)\b|england|scotland|wales|northern ireland|"
+        r"london|new mills|pontyclun|miskin|dundee|londonderry", location))
+    return canada or uk
 # ----------------------------------------------------------------------------
 
 
@@ -143,7 +165,9 @@ def load_state():
 
 
 def save_state(state):
-    STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp = STATE_FILE.with_suffix('.tmp')
+    temp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(STATE_FILE)
 
 
 # ============================ CHROME / PLAYWRIGHT =============================
@@ -173,12 +197,27 @@ def launch_chrome(debug=True):
 # ============================ UI HELPERS ======================================
 def snap(page, name):
     DEBUG_DIR.mkdir(exist_ok=True)
-    stamp = f"{int(time.time())}_{re.sub(r'[^a-z0-9]+', '_', name.lower())}"
+    stamp = f"{time.time_ns()}_{re.sub(r'[^a-z0-9]+', '_', name.lower())[:120]}"
     try:
-        page.screenshot(path=str(DEBUG_DIR / f"{stamp}.png"))
-        (DEBUG_DIR / f"{stamp}.html").write_text(page.content(), encoding="utf-8")
-    except Exception:
-        pass
+        if page is None or page.is_closed() or urlsplit(page.url).hostname in {"mail.google.com", "accounts.google.com"}:
+            return None
+        page.screenshot(path=str(DEBUG_DIR / f"{stamp}.png"), timeout=4000,
+                        mask=[page.locator('input[type="password"], input[autocomplete="one-time-code"], input[id^="pin-code-"]')])
+        # Save a structural copy for debugging without executable scripts or stored field values.
+        dom = page.evaluate("""() => {
+            const doc=document.documentElement.cloneNode(true);
+            doc.querySelectorAll('script,template,meta,iframe,link').forEach(e=>e.remove());
+            doc.querySelectorAll('*').forEach(e=>{
+                for(const a of [...e.attributes]) if(!/^(id|name|class|role|type|required|disabled|readonly|for|placeholder|aria-label|aria-hidden|aria-required|aria-invalid|data-automation-id)$/.test(a.name)) e.removeAttribute(a.name);
+                if(e.matches('textarea')) e.textContent='';
+            });
+            return doc.outerHTML;
+        }""")
+        (DEBUG_DIR / f"{stamp}.html").write_text(dom, encoding="utf-8")
+        return stamp
+    except Exception as exc:
+        print(f"    Could not save full page evidence ({type(exc).__name__})")
+        return stamp if (DEBUG_DIR / f"{stamp}.png").exists() else None
 
 
 def clear_jobright_intercept(page):
@@ -199,6 +238,25 @@ def clear_jobright_intercept(page):
         return 0
 
 
+def accept_authorized_cookie_prompt(page):
+    """Accept the known site cookie dialog the applicant already reviewed."""
+    for frame in page.frames:
+        try:
+            button = frame.locator("#consent_prompt_submit:visible").first
+            if button.count() and button.is_visible():
+                button.click(timeout=5000)
+                page.wait_for_timeout(500)
+                print("    accepted reviewed cookie prompt", flush=True)
+                return True
+        except Exception:
+            continue
+    return False
+
+
+FORWARD_ACTION = r"^\s*(?:(?:save\s*(?:and|&)\s*)?(?:continue(?: to (?:the )?next (?:page|step))?|next(?: step| page)?))\s*(?:[▶►›»→❯]+)?\s*$"
+SUBMIT_ACTION = r"^\s*submit(?: (?:your |my )?application)?\s*(?:[▶►›»→❯]+)?\s*$"
+
+
 def find(page, pattern, timeout=8, roles=("button", "link"), match_text=True):
     """Find first visible element whose accessible name / text matches regex, in the page AND all iframes
     (extension panels are often iframes / shadow DOM; Playwright pierces open shadow DOM)."""
@@ -211,10 +269,30 @@ def find(page, pattern, timeout=8, roles=("button", "link"), match_text=True):
                 if match_text:
                     cands.append(fr.get_by_text(rx))
                 for loc in cands:
-                    for i in range(min(loc.count(), 5)):
+                    for i in range(loc.count()):
                         el = loc.nth(i)
-                        if el.is_visible():
+                        if el.is_visible() and not _disabled_for_action(el):
                             return el
+            except Exception:
+                pass
+            # Some ATS pages render a visible, clickable control without an ARIA
+            # role or accessible name. Check the rendered label of common control
+            # elements as a fallback; keep normal Playwright actionability checks.
+            try:
+                controls = fr.locator(
+                    'button, input[type="button"], input[type="submit"], '
+                    'input[type="reset"], a[href], [role="button"], [role="link"], '
+                    '[role="menuitem"], [onclick], summary')
+                visible = controls.evaluate_all("""els => els.map((e, i) => ({i,
+                    visible: !!(e.getClientRects().length) && getComputedStyle(e).visibility !== 'hidden',
+                    disabled: !!e.disabled || e.getAttribute('aria-disabled') === 'true',
+                    names: [e.getAttribute('aria-label'), e.getAttribute('title'),
+                        e.tagName === 'INPUT' ? e.value : '', e.innerText].filter(Boolean)
+                        .map(label => label.replace(/\\s+/g,' ').trim())
+                })).filter(x => x.visible && !x.disabled)""")
+                for item in visible:
+                    if any(rx.search(label) for label in item['names']):
+                        return controls.nth(item['i'])
             except Exception:
                 pass
         if time.time() >= end:
@@ -222,9 +300,40 @@ def find(page, pattern, timeout=8, roles=("button", "link"), match_text=True):
         time.sleep(0.5)
 
 
+def _disabled_for_action(locator):
+    try:
+        return (locator.is_disabled() or
+                locator.get_attribute("aria-disabled") == "true")
+    except Exception:
+        return False
+
+
+def _visible_action_labels(page, limit=12):
+    labels = []
+    selector = ('button, input[type="button"], input[type="submit"], a[href], '
+                '[role="button"], [role="link"], [role="menuitem"], [onclick]')
+    for frame in page.frames:
+        try:
+            controls = frame.locator(selector)
+            visible = controls.evaluate_all("""els => els.filter(e =>
+                !!(e.getClientRects().length) && getComputedStyle(e).visibility !== 'hidden'
+            ).map(e => (e.getAttribute('aria-label') || e.getAttribute('title') || e.value ||
+                e.innerText || e.textContent || '').replace(/\\s+/g,' ').trim())""")
+            for label in visible:
+                if label and label not in labels:
+                    labels.append(label[:100])
+                    if len(labels) >= limit:
+                        return labels
+        except Exception:
+            continue
+    return labels
+
+
 def click(page, pattern, timeout=8, label=None):
     el = find(page, pattern, timeout)
     if not el:
+        print(f"    click target not found: {label or pattern}; visible controls: "
+              f"{_visible_action_labels(page)}", flush=True)
         return False
     try:
         el.scroll_into_view_if_needed(timeout=2000)
@@ -233,11 +342,31 @@ def click(page, pattern, timeout=8, label=None):
     clear_jobright_intercept(page)
     try:
         el.click(timeout=5000)
-    except Exception:
+    except Exception as first_error:
         # Retry only after clearing Jobright's known injected shield. A generic
         # force click can silently bypass an employer modal or confirmation.
         clear_jobright_intercept(page)
-        el.click(timeout=5000)
+        try:
+            el.click(timeout=5000)
+        except Exception as retry_error:
+            # Text matching can identify a nested span inside a custom button.
+            # Escalate only to its nearest explicit interactive ancestor and
+            # still use Playwright's normal visibility/hit-target checks.
+            try:
+                ancestor = el.locator(
+                    'xpath=ancestor-or-self::*[self::button or self::a or '
+                    '@role="button" or @role="link" or @role="menuitem" or @onclick][1]')
+                if ancestor.count() and ancestor.is_visible() and not _disabled_for_action(ancestor):
+                    ancestor.click(timeout=5000)
+                else:
+                    raise retry_error
+            except Exception as ancestor_error:
+                print(f"    click failed: {label or pattern}; "
+                      f"first={type(first_error).__name__}: {first_error}; "
+                      f"retry={type(retry_error).__name__}: {retry_error}; "
+                      f"ancestor={type(ancestor_error).__name__}: {ancestor_error}; "
+                      f"visible controls: {_visible_action_labels(page)}", flush=True)
+                raise
     print(f"    clicked: {label or pattern}")
     return True
 
@@ -262,6 +391,28 @@ def has_text(page, pattern, timeout=1):
 
 
 # ============================ FLOW STEPS ======================================
+def jobright_resume_selector(tab, timeout=0):
+    """Find Jobright's resume dropdown in the extension iframe or page."""
+    deadline = time.monotonic() + timeout
+    while True:
+        for frame in tab.frames:
+            try:
+                selector = frame.locator(".ant-select-selector:visible").filter(
+                    has_text="Your resume")
+                if not selector.count() and RESUME_PREFIX:
+                    selector = frame.locator(".ant-select-selector:visible").filter(
+                        has_text=re.compile(re.escape(RESUME_PREFIX) + r".*SkillBank", re.I))
+                    if selector.count() != 1:
+                        continue
+                if selector.count() and selector.first.is_visible():
+                    return frame, selector.first
+            except Exception:
+                continue
+        if time.monotonic() >= deadline:
+            return None, None
+        tab.wait_for_timeout(250)
+
+
 def select_base_resume(tab, job):
     """Pick and verify a named resume in Jobright's resume editor."""
     # The editor often opens as a background tab with a zero-sized viewport.
@@ -275,15 +426,55 @@ def select_base_resume(tab, job):
     if not RESUME_PREFIX:
         raise RuntimeError("Set resume_prefix in candidate.json to match your Jobright resume names")
     filename = f"{RESUME_PREFIX}{track}_SkillBank"
-    selector = tab.locator(".ant-select-selector:visible").filter(has_text="Your resume")
-    selector.wait_for(state="visible", timeout=45000)
+    # A completed editor and a base-resume picker are alternative states.
+    # CoStar and Starkey rendered the completed editor during this wait.
+    deadline = time.monotonic() + 45
+    while True:
+        frame, selector = jobright_resume_selector(tab)
+        if selector is not None:
+            break
+        if tailored_resume_ready(tab, job):
+            return False
+        if time.monotonic() >= deadline:
+            break
+        tab.wait_for_timeout(350)
+    if selector is None:
+        raise TimeoutError("Jobright resume selector did not appear in any frame")
     if filename not in selector.inner_text():
-        option = tab.locator(".ant-select-item-option:visible").filter(has_text=filename)
-        if not option.is_visible():
+        option = frame.locator(".ant-select-item-option:visible").filter(has_text=filename)
+        if not option.count() or not option.first.is_visible():
             selector.click(timeout=5000)
-        option.click(timeout=5000)
+            option.wait_for(state="visible", timeout=10000)
+        option.first.click(timeout=5000)
     selector.filter(has_text=filename).wait_for(state="visible", timeout=30000)
     print(f"    Selected base resume: {filename}")
+    return True
+
+
+def tailored_resume_ready(tab, job):
+    """Recognize Jobright's completed, job-specific tailored-resume handoff."""
+    if not find(tab, r"continue to autofill", timeout=0,
+                roles=(), match_text=True):
+        return False
+    chunks = []
+    for frame in tab.frames:
+        try:
+            chunks.append(frame.locator("body").inner_text(timeout=1500))
+        except Exception:
+            continue
+    try:
+        chunks.append(tab.title())
+    except Exception:
+        pass
+    text = " ".join(chunks)
+    words = [word for word in re.findall(r"[a-z0-9]+", job["title"].casefold())
+             if len(word) > 3 and word not in {"intern", "internship", "summer", "fall", "spring"}]
+    if not words:
+        return False
+    normalized_text = re.sub(r"[^a-z0-9]+", " ", text.casefold())
+    matched = sum(bool(re.search(rf"\b{re.escape(word)}\b", normalized_text))
+                  for word in words)
+    return matched >= min(2, len(words))
 
 
 JOBRIGHT_EDITOR_RE = r"add a new job for this page|job details are ready to review"
@@ -343,75 +534,75 @@ def save_jobright_editor(tab, timeout=12):
     return True
 
 
+def refresh_jobright(page):
+    """Finish Jobright's downloaded update before using this application page."""
+    for frame in list(page.frames):
+        if frame.is_detached():
+            continue
+        button = frame.locator('button.jobright-version-modal-primary:visible').filter(
+            has_text=re.compile(r'^\s*Refresh Autofill\s*$', re.I))
+        if not button.count():
+            continue
+        try:
+            with page.expect_navigation(wait_until='domcontentloaded', timeout=8000):
+                button.first.click(timeout=4000)
+        except Exception:
+            if not frame.is_detached() and button.count():
+                raise
+            page.wait_for_load_state('domcontentloaded', timeout=10000)
+        print('    Clicked Jobright Refresh Autofill; rechecking the reloaded page', flush=True)
+        return True
+    return False
+
+
 def jobright_generate_button(tab):
     """Make the add/save/retry path explicit before giving up on Jobright."""
-    failed = r"failed to analyze job"
-
-    def wait_for_generate(timeout=45):
-        deadline = time.monotonic() + timeout
-        editor_saved = False
-        while time.monotonic() < deadline:
-            editor_open = jobright_editor_open(tab)
-            if editor_open and not editor_saved:
-                editor_saved = save_jobright_editor(tab, timeout=2)
-            elif not editor_open:
-                editor_saved = False
-            generate = find(tab, r"generate custom resume", timeout=0,
-                            roles=("button", "link"), match_text=True)
-            if generate:
-                return generate
-            tab.wait_for_timeout(400)
-        return None
-
-    for attempt in range(2):
-        if has_text(tab, failed, timeout=0):
-            if attempt:
-                break
-            if not click(tab, r"^\s*back\s*$", timeout=5,
-                         label="Back to Jobright job details"):
-                break
-            tab.wait_for_timeout(700)
-
-        # Jobright can show an "Add This Job" modal over a Generate Custom
-        # Resume button. Dismiss that prompt first, then save the parsed job.
-        add_prompt = find(tab, r"^\s*add this job\s*$", timeout=0,
-                          roles=("button",), match_text=False)
-        if add_prompt:
-            click(tab, r"^\s*add this job\s*$", timeout=1,
-                  label="Add This Job")
-            generate = wait_for_generate(timeout=45)
-            if generate:
-                return generate
-
-        editor = jobright_editor_open(tab)
-        if editor:
-            if not save_jobright_editor(tab):
-                snap(tab, "jobright_save_missing")
+    deadline = time.monotonic() + 12
+    last_action = None
+    retried_analysis = False
+    refreshed = False
+    while time.monotonic() < deadline:
+        if refresh_jobright(tab):
+            last_action = None
+            deadline = time.monotonic() + 12
+            if refreshed:
+                raise RuntimeError('Jobright repeatedly requested a refresh during resume preparation')
+            refreshed = True
+        if has_text(tab, r'^failed to analyze job$', timeout=0):
+            if retried_analysis:
+                print("    Jobright analysis failed again after Back and retry")
                 return None
-            generate = wait_for_generate(timeout=45)
-            if generate:
-                return generate
-
-        generate = find(tab, r"generate custom resume", timeout=2,
-                        roles=("button", "link"), match_text=True)
-        if generate:
-            return generate
-
-        # The "Add This Job" prompt is a separate state from the parsed-job
-        # editor. Save the editor, then wait for Generate Custom Resume to appear.
-        added = click(tab, r"^\s*add this job\s*$", timeout=3,
-                      label="Add This Job")
-        if not added:
-            added = click(tab, r"add this job in one click", timeout=2,
-                          label="Add This Job")
-        if added:
-            generate = wait_for_generate(timeout=45)
-            if generate:
-                return generate
-
-        if attempt == 0 and has_text(tab, failed, timeout=0):
+            panel = tab.locator('#jobright-helper-root, #jobright-helper-id')
+            back = panel.get_by_role('button', name=re.compile(r'^back$', re.I))
+            if not back.count():
+                return None
+            back.first.click(timeout=4000)
+            print("    Clicked Back on Jobright analysis failure")
+            retried_analysis = True
+            tab.get_by_text(re.compile(r'^failed to analyze job$', re.I)).first.wait_for(
+                state='hidden', timeout=4000)
+            last_action = None
+            deadline = time.monotonic() + 15
             continue
-        break
+        if jobright_editor_open(tab):
+            if last_action != 'save':
+                if not save_jobright_editor(tab, timeout=3):
+                    return None
+                last_action = 'save'
+                deadline = time.monotonic() + 45
+        else:
+            add = find(tab, r'^\s*\+?\s*add this job(?: in one click)?\s*$', timeout=0,
+                       roles=('button','link'), match_text=False)
+            prompt = has_text(tab, r'^add this job first$', timeout=0)
+            generate = find(tab, r'generate custom resume', timeout=0, match_text=True)
+            if generate and not prompt:
+                return generate
+            if add and last_action != 'add':
+                add.click(timeout=4000)
+                print("    clicked: Add This Job")
+                last_action = 'add'
+                deadline = time.monotonic() + 35
+        tab.wait_for_timeout(350)
     return None
 
 
@@ -435,19 +626,57 @@ def jobright_resume_flow(tab, job):
         if resume_tab:
             tab = resume_tab
             break
+        if has_text(tab, r"^add this job first$", timeout=0) or jobright_resume_selector(tab)[1] is not None:
+            break
         tab.wait_for_timeout(250)
-    if not tab.locator(".ant-select-selector:visible").filter(has_text="Your resume").count():
-        action = find(tab, r"^fix my resume now$|^your resume\b", timeout=15)
-        if action and re.fullmatch(r"fix my resume now", action.inner_text().strip(), re.I):
+    # The extension can render its Add This Job prompt after the first
+    # Generate click. Catch that delayed state here, save the listing, then
+    # reopen Generate Custom Resume before looking for the resume selector.
+    delayed_add_prompt = find(tab, r"^\s*\+?\s*add this job(?: in one click)?\s*$", timeout=0,
+                              roles=("button", "link"), match_text=False)
+    if delayed_add_prompt:
+        print("    Jobright requested Add This Job after opening Generate", flush=True)
+        delayed_add_prompt.click(timeout=4000)
+        print("    clicked: Add This Job")
+        generate = jobright_generate_button(tab)
+        if not generate:
+            snap(tab, "jobright_add_job_not_ready")
+            return None
+        existing_pages = set(tab.context.pages)
+        generate.click(timeout=12000)
+        print("    clicked: Generate Custom Resume after adding job", flush=True)
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            resume_tab = next((page for page in tab.context.pages if page not in existing_pages
+                               and page.url.startswith("https://jobright.ai/jobs/info/")), None)
+            if resume_tab:
+                tab = resume_tab
+                break
+            tab.wait_for_timeout(250)
+    tab.bring_to_front()
+    if jobright_resume_selector(tab)[1] is None and not tailored_resume_ready(tab, job):
+        action = find(tab, r"^fix my resume now$", timeout=4)
+        if action:
             action.click(timeout=5000)
 
+    # Jobright may return directly to a previously generated, job-specific
+    # resume. In that state the base-resume selector is intentionally absent;
+    # the caller should click Continue to Autofill instead of timing out.
+    if tailored_resume_ready(tab, job):
+        print("    Jobright has this job's tailored resume ready for Autofill", flush=True)
+        return tab
+
     try:
-        select_base_resume(tab, job)
+        if not select_base_resume(tab, job):
+            print("    Jobright finished rendering the tailored resume during selection", flush=True)
+            return tab
     except Exception as error:
         print(f"    Base resume selection failed: {str(error).splitlines()[0]}")
         snap(tab, "base_resume_selection_failed")
         return None
-    click(tab, r"improve my resume for this job", timeout=10)
+    if not click(tab, r"improve my resume for this job", timeout=10):
+        snap(tab, "jobright_improve_missing")
+        return None
 
     time.sleep(2)
     check_all_checkboxes(tab)
@@ -457,86 +686,155 @@ def jobright_resume_flow(tab, job):
     return tab
 
 
-def reset_password_via_gmail(ctx, new_password):
-    """Best-effort: open Gmail in the logged-in profile, open latest reset email, set the password."""
-    print("    -> resetting password via Gmail")
-    mail = ctx.new_page()
-    try:
-        mail.goto("https://mail.google.com/mail/u/0/#search/newer_than%3A1h+(reset+OR+password)")
-        time.sleep(6)
-        row = mail.locator("tr.zA").first
-        row.click(timeout=15000)
-        time.sleep(3)
-        with ctx.expect_page(timeout=15000) as pi:
-            click(mail, r"reset (your )?password|reset|set (a )?new password|create (a )?new password", timeout=10)
-        rp = pi.value
-        rp.wait_for_load_state("domcontentloaded")
-        pw = rp.locator("input[type=password]")
-        for i in range(pw.count()):
-            pw.nth(i).fill(new_password)
-        click(rp, r"reset|submit|save|continue|update", timeout=8)
-        time.sleep(4)
-        rp.close()
-        return True
-    except Exception as e:
-        print(f"    gmail reset failed: {e}")
-        snap(mail, "gmail_reset_failed")
-        return False
-    finally:
-        mail.close()
+ACCOUNT_EMAIL = (
+    'input[type="email"], input[autocomplete="email"], input[data-automation-id="email"], '
+    'input[name*=mail i], input[autocomplete="username"], input[autocomplete="username email"]'
+)
+ACCOUNT_CREATE = re.compile(r'^\s*(?:create (?:an? )?account|sign up|register)(?:\s*[\u25b6\u25ba\u203a\u00bb\u2192]+)?\s*$', re.I)
+ACCOUNT_SIGN_IN = re.compile(r'^\s*(?:sign in|log in)(?:\s*[\u25b6\u25ba\u203a\u00bb\u2192]+)?\s*$', re.I)
+ACCOUNT_PANEL_SIGN_IN = re.compile(r'^\s*sign in(?:\s*&\s*autofill)?\s*[\u25b6\u25ba\u203a\u00bb\u2192]*\s*$', re.I)
+ACCOUNT_PANEL_CREATE = re.compile(r'^\s*(?:create account|account creation\s*&\s*autofill)\s*[\u25b6\u25ba\u203a\u00bb\u2192]*\s*$', re.I)
+ACCOUNT_CONSENT = re.compile(
+    r'i (?:have (?:read|reviewed)|accept|agree|consent|acknowledge)|'
+    r'by (?:creating (?:an? |this )?account|clicking).{0,200}(?:agree|terms|consent)', re.I | re.S)
 
 
-def account_step(ctx, page, password):
-    """create account -> sign in (-> reset password if creds rejected)."""
-    # Only act on actual password-form buttons. Broad text matching was
-    # mistaking a repeated "Register" heading/link on multi-step portals for
-    # an account action and clicking it on every application step.
-    password_fields = page.locator('input[type=password]:visible')
-    if not password_fields.count():
-        return
-    create = find(page, r"^\s*(?:create (?:an )?account|sign up|register)\s*$",
-                  timeout=0, roles=("button",), match_text=False)
-    sign_in = find(page, r"^\s*(?:sign in|log in)\s*$",
-                   timeout=0, roles=("button",), match_text=False)
-    if create:
-        terms = page.get_by_role("checkbox", name=re.compile(
-            r"read and consent to (?:the )?terms and conditions", re.I))
-        if terms.count() and not terms.first.is_checked():
-            print("    Account creation requires the applicant to read and accept terms; leaving it unchecked")
-            return False
-        for sel in ("input[type=email]", "input[name*=mail i]", "input[autocomplete=username]"):
-            f = page.locator(sel).first
-            if f.count() and f.is_visible():
-                f.fill(EMAIL)
+def _account_feedback(frame, form):
+    # Check for an explicit result on the employer portal. Text from the
+    # extension dashboard ("Completed 100%") only describes field completion.
+    if frame.is_detached():
+        return 'account_advanced'
+    verification = frame.get_by_text(re.compile(
+        r'(?:check your (?:email|inbox).{0,100}(?:verify|activate|confirm)|'
+        r'(?:verification|activation) (?:link|email) (?:was|has been) sent|'
+        r'please (?:verify|activate) your (?:email address|account))', re.I))
+    if any(x.is_visible() for x in verification.all()):
+        return 'email_verification_required'
+    errors = frame.locator('[role="alert"]:visible, [data-automation-id*="error" i]:visible')
+    for msg in errors.all_text_contents():
+        if re.search(r'already (?:exists|registered|in use)|account (?:already )?exists', msg, re.I):
+            return 'existing_account'
+        if re.search(r'incorrect|invalid|wrong|locked|password|enter (?:an? |your )?email|required', msg, re.I):
+            return 'account_signin_required'
+    if not form.locator('input[type=password]:visible').count():
+        return 'account_advanced'
+    return None
+
+
+def account_step(ctx, page, password, retry_login=False):
+    """Operate on the active employer credential form and verify its transition."""
+    for frame in list(page.frames):
+        if frame.is_detached():
+            continue
+        if frame.url.startswith('chrome-extension:'):
+            continue
+        if not frame.locator('input[type=password]:visible').count():
+            continue
+        forms = frame.locator('form:visible').filter(has=frame.locator('input[type=password]:visible'))
+        if forms.count() == 1:
+            form = forms.first
+        elif not forms.count() and frame.locator('input[type=password]:visible').count() <= 2:
+            dialogs = frame.get_by_role('dialog').filter(has=frame.locator('input[type=password]:visible'))
+            if dialogs.count() > 1:
+                return 'account_signin_required'
+            form = dialogs.first if dialogs.count() else frame.locator('body')
+        else:
+            print('    Multiple visible credential forms; cannot identify the active account action.')
+            return 'account_signin_required'
+
+        # A Workday header "Sign In" and a form footer "Already have an
+        # account?" are present even while registering. Only select the
+        # control associated with the visible employer credential form.
+        workday = form.get_attribute('data-automation-id') == 'signInFormo'
+        fields = form.locator('input[type=password]:visible')
+        registering = fields.count() > 1 or fields.first.get_attribute('autocomplete') == 'new-password'
+        if registering and workday and retry_login:
+            switch = frame.locator('[data-automation-id="signInLink"]:visible')
+            if switch.count() == 1:
+                switch.click(timeout=5000)
+                print("    Returning applicant: switched to the employer Sign In form")
+                return 'account_advanced'
+        if re.search(r'reset (?:your )?password|change (?:your )?password', page.title(), re.I):
+            return 'account_signin_required'
+        if not registering and not form.get_by_role('button', name=ACCOUNT_SIGN_IN).count():
+            registering = form.get_by_role('button', name=ACCOUNT_CREATE).count() == 1
+
+        # The extension can precheck these checkboxes. Its choice is not a
+        # record that the applicant reviewed that employer's account terms.
+        if registering and (form.locator('[data-automation-id="createAccountCheckbox"]').count()
+                            or form.get_by_role('checkbox', name=ACCOUNT_CONSENT).count()
+                            or ACCOUNT_CONSENT.search(form.inner_text())):
+            print('    Employer account creation requires an explicit acknowledgment.')
+            return 'consent_required'
+
+        email = form.locator(ACCOUNT_EMAIL).filter(visible=True)
+        if email.count() != 1 or not password:
+            print('    Credential form is missing an unambiguous email field or a supplied password.')
+            return 'account_signin_required'
+        try:
+            if email.input_value().strip().casefold() != EMAIL.casefold():
+                email.fill(EMAIL, timeout=3000)
+            if email.input_value().strip().casefold() != EMAIL.casefold():
+                return 'account_signin_required'
+            for field in fields.all():
+                if field.input_value() != password:
+                    field.fill(password, timeout=3000)
+                if field.input_value() != password:
+                    return 'account_signin_required'
+        except Exception:
+            print('    Employer credential field could not be filled.')
+            return 'account_signin_required'
+
+        label = ACCOUNT_CREATE if registering else ACCOUNT_SIGN_IN
+        action_name = 'Create Account' if registering else 'Sign In'
+        # Workday renders a role=button click_filter wrapper; the native
+        # submit inside it has aria-hidden=true and tabindex=-2. Prefer the
+        # Jobright dashboard action when visible, then the employer wrapper.
+        actions = []
+        for pane in page.frames:
+            root = pane.locator('#jobright-helper-root, #jobright-helper-id, .job-profile-completion-section')
+            for btn in root.get_by_role('button', name=ACCOUNT_PANEL_CREATE if registering else ACCOUNT_PANEL_SIGN_IN).all():
+                actions.append(btn)
+        if workday:
+            actions.extend(form.locator('[data-automation-id="click_filter"]:visible').all())
+        actions.extend(form.get_by_role('button', name=label).all())
+        clicked = False
+        for button in actions:
+            try:
+                if not button.is_visible() or not button.is_enabled():
+                    continue
+                clear_jobright_intercept(page)
+                button.click(timeout=3500)
+                clicked = True
                 break
-        for field in password_fields.all():
-            if field.is_visible():
-                field.fill(password)
-        create.click(timeout=5000)
-        print("    clicked: Create Account", flush=True)
-        time.sleep(3)
-        if not page.locator('input[type=password]:visible').count():
-            return
-
-    sign_in = find(page, r"^\s*(?:sign in|log in)\s*$",
-                   timeout=0, roles=("button",), match_text=False)
-    if sign_in and page.locator('input[type=password]:visible').count():
-        for sel in ("input[type=email]", "input[name*=mail i]", "input[autocomplete=username]"):
-            f = page.locator(sel).first
-            if f.count() and f.is_visible():
-                f.fill(EMAIL)
-                break
-        page.locator('input[type=password]:visible').first.fill(password)
-        sign_in.click(timeout=5000)
-        print("    clicked: Sign In", flush=True)
-        time.sleep(3)
-        if has_text(page, r"incorrect|invalid|wrong|does ?n.t match|not recognized|try again", timeout=3):
-            if click(page, r"reset|forgot", timeout=3):
-                time.sleep(2)
-                reset_password_via_gmail(ctx, password)
-                page.bring_to_front()
-                page.reload()
-                time.sleep(3)
+            except Exception:
+                # A navigation can detach a clicked element. Inspect the
+                # form before issuing another action to avoid a double submit.
+                result = _account_feedback(frame, form)
+                if result:
+                    return 'account_signin_required' if result == 'existing_account' else result
+        if not clicked:
+            print(f'    No actionable {action_name} control on the active credential form.')
+            return 'account_signin_required'
+        print(f'    Clicked {action_name} on the active credential form.', flush=True)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            result = _account_feedback(frame, form)
+            if result == 'existing_account':
+                if registering and workday:
+                    switch = frame.locator('[data-automation-id="signInLink"]:visible')
+                    if switch.count() == 1 and switch.is_enabled():
+                        switch.click(timeout=3500)
+                        frame.locator('[data-automation-id="signInSubmitButton"]').wait_for(
+                            state='attached', timeout=5000)
+                        return 'account_advanced'
+                return 'account_signin_required'
+            if result:
+                return result
+            page.wait_for_timeout(250)
+        print(f'    {action_name} was clicked but the employer still shows the credential form.')
+        return 'account_signin_required'
+    return None
 
 
 def complete_email_verification(ctx, page):
@@ -568,8 +866,27 @@ def complete_email_verification(ctx, page):
                 return True
             finally:
                 mail.close()
-    sender = OTP_SENDERS.get(location.hostname)
-    oracle = bool(sender and "/apply/email" in location.path)
+    oracle_frame = None
+    for frame in page.frames:
+        try:
+            if frame.locator('input[id^="pin-code-"]:visible').count() == 6:
+                oracle_frame = frame
+                break
+        except Exception:
+            continue
+    oracle_frame_host = urlsplit(oracle_frame.url).hostname if oracle_frame else None
+    sender = OTP_SENDERS.get(location.hostname) or OTP_SENDERS.get(oracle_frame_host)
+    oracle_text = ""
+    if oracle_frame:
+        try:
+            oracle_text = oracle_frame.locator('body').inner_text(timeout=1500)
+        except Exception:
+            pass
+    oracle_hcm = bool(oracle_frame and re.search(
+        r"verify it.s you|verification code|one-time pass code", oracle_text, re.I))
+    if oracle_hcm and not sender:
+        return False
+    oracle = bool(sender and ("/apply/email" in location.path or oracle_hcm))
     qualcomm = location.hostname == "careers.qualcomm.com" and location.path == "/careers/apply"
     if not oracle and not qualcomm:
         return None
@@ -577,8 +894,9 @@ def complete_email_verification(ctx, page):
     if oracle:
         subject = "Confirm your identity"
         code_pattern = r"one-time pass code\s*:\s*(\d{6})\b"
-        email_input = page.locator('input[name="primary-email"][type="email"]:visible')
-        fields = page.locator('input[id^="pin-code-"]:visible')
+        otp_page = oracle_frame or page
+        email_input = otp_page.locator('input[name="primary-email"][type="email"]:visible')
+        fields = otp_page.locator('input[id^="pin-code-"]:visible')
         request_button, verify_button = r"^next$", r"^verify$"
     else:
         if not has_text(page, r"^check your email$|^sign in$", timeout=0):
@@ -608,7 +926,10 @@ def complete_email_verification(ctx, page):
     if fields.count() != 6:
         return False
 
-    query = quote(f'from:{sender} to:{EMAIL} subject:"{subject}" after:{requested_at}')
+    query_text = f'to:{EMAIL} subject:"{subject}" after:{requested_at}'
+    if sender:
+        query_text = f'from:{sender} ' + query_text
+    query = quote(query_text)
     mail = ctx.new_page()
     try:
         mail.goto(f"https://mail.google.com/mail/u/0/#search/{query}", wait_until="domcontentloaded", timeout=15000)
@@ -618,6 +939,10 @@ def complete_email_verification(ctx, page):
             if EMAIL.lower() in mail.title().lower():
                 messages = mail.locator("tr.zA").filter(has_text=re.compile(re.escape(subject), re.I))
                 matches = re.findall(code_pattern, "\n".join(messages.all_text_contents()), re.I)
+                if not matches and messages.count() == 1:
+                    messages.first.click(timeout=5000)
+                    mail.wait_for_timeout(500)
+                    matches = re.findall(code_pattern, mail.locator('body').inner_text(), re.I)
                 if matches:
                     if len(set(matches)) != 1:
                         return False
@@ -630,7 +955,7 @@ def complete_email_verification(ctx, page):
         page.bring_to_front()
         if oracle:
             for index, digit in enumerate(code, 1):
-                page.locator(f"#pin-code-{index}").fill(digit)
+                otp_page.locator(f"#pin-code-{index}").fill(digit)
         else:
             fields.first.click(timeout=5000)
             page.keyboard.type(code, delay=90)
@@ -728,6 +1053,14 @@ def missing_required_fields(page):
                         continue  # Resume attachment is checked separately at Submit.
                     if kind == 'radio' and name and radio_checked.get(name):
                         continue
+                    # Greenhouse repeats required on every option in a
+                    # multi-choice fieldset, including mutually exclusive dates.
+                    if kind == 'checkbox' and name.endswith('[]') and field.evaluate("""e => {
+                        const group = e.closest('fieldset[aria-required="true"]');
+                        return group && Array.from(group.querySelectorAll('input[type=checkbox]'))
+                            .some(x => x.name === e.name && x.checked);
+                    }"""):
+                        continue
                     value = field.evaluate(
                         "e => (e.type === 'checkbox' || e.type === 'radio') ? e.checked : e.value")
                     if value is not True and not str(value or '').strip():
@@ -742,16 +1075,15 @@ def missing_required_fields(page):
                           if (e.getAttribute('role') !== 'combobox' &&
                               !e.classList.contains('select__input')) return '';
                           const box = e.closest('.select__control')?.querySelector('.select__value-container');
-                          return box?.innerText?.trim() || '';
+                          return box?.querySelector('.select__single-value,.select__multi-value')?.textContent?.trim() || '';
                         }""")
                         if selected:
                             continue
-                        label = field.get_attribute('aria-label') or field.get_attribute('placeholder') or name
-                        if not label:
-                            label = field.evaluate(
-                                "e => Array.from(e.labels || []).map(l => l.textContent.trim()).join(' ') || "
-                                "(e.getAttribute('aria-labelledby') || '').split(/\\s+/).map(id => "
-                                "document.getElementById(id)?.textContent || '').join(' ')")
+                        label = field.evaluate(
+                            "e => e.getAttribute('aria-label') || Array.from(e.labels || []).map(l => l.textContent.trim()).join(' ') || "
+                            "(e.getAttribute('aria-labelledby') || '').split(/\\s+/).map(id => "
+                            "document.getElementById(id)?.textContent || '').join(' ').trim()")
+                        label = label or name or field.get_attribute('placeholder')
                         missing.append((label or 'Required field').strip()[:180])
                 except Exception:
                     continue
@@ -798,7 +1130,7 @@ def application_outcome(page):
             if frame == page.main_frame:
                 raise
             # Extension/analytics frames can detach during navigation.
-    content = '\n'.join(snapshots)
+    content = '\n'.join(part for part in snapshots if isinstance(part, str))
     if re.search(r'already received your application|application is on file', content, re.I):
         return 'already_applied'
     if re.search(
@@ -815,7 +1147,7 @@ def application_outcome(page):
                     frame_text = frame.locator('body').inner_text()
                     if (re.search(r'please click|select all|verify you are|please try again|i[’\']?m not a robot',
                                   frame_text, re.I)
-                            or re.search(r'confirm.{0,30}not a robot|captcha|recaptcha', content, re.I)):
+                            or re.search(r'please (?:complete|solve) (?:the )?(?:captcha|recaptcha)', content, re.I)):
                         return 'captcha_required'
             except Exception:
                 pass
@@ -839,21 +1171,133 @@ def complete_ukg_profile(page):
     # Playwright.check() otherwise clicks successfully and then reports failure.
     if consent.count() == 0:
         pass
-    elif consent.get_attribute('data-tag-name') == 'checkbox':
-        if consent.get_attribute('checked') != 'true':
-            consent.click(timeout=8000)
-        if consent.get_attribute('checked') != 'true':
-            return False
     else:
-        consent.check(timeout=8000)
+        return False
     page.get_by_role('button', name='Create account', exact=True).click(timeout=8000)
     page.wait_for_timeout(3000)
     return '/AuthCode/Register' not in page.url
 
 
+def set_internship_start(field, requested):
+    """Use the employer's date picker when its displayed input is read-only."""
+    display = f'{requested:%B} {requested.day}, {requested.year}'
+    accepted = {display, requested.isoformat(), requested.strftime('%m/%d/%Y')}
+    if field.input_value().strip() in accepted:
+        return
+    if field.get_attribute('readonly') is None:
+        value = requested.isoformat() if field.get_attribute('type') == 'date' else display
+        field.fill(value, timeout=2000)
+        field.press('Tab', timeout=1500)
+    else:
+        # Tesla's read-only input uses an adjacent calendar. Adjacent-month
+        # days can have the same numeral in the grid as the requested day.
+        group = field.locator('..')
+        picker = group.locator('.tds-date-picker')
+        if picker.count() != 1:
+            print('    Start date uses an unrecognized read-only widget')
+            return
+        if not picker.is_visible() or group.locator('.tds-tooltip--closed').count():
+            group.locator('button:has(svg.tds-icon-calendar)').click(timeout=2000)
+        heading = picker.locator('.tds-date-picker-month label')
+        for _ in range(25):
+            shown = datetime.strptime(heading.inner_text(timeout=1500).strip(), '%B %Y').date()
+            delta = (requested.year - shown.year) * 12 + requested.month - shown.month
+            if delta == 0:
+                day = picker.locator('.tds-day:not(.tds-day--not-this-month)').filter(
+                    has_text=re.compile(rf'^\s*{requested.day}\s*$'))
+                day.click(timeout=2000)
+                break
+            year, month = divmod(shown.year * 12 + shown.month - 1 + (1 if delta > 0 else -1), 12)
+            label = date(year, month + 1, 1).strftime('%B %Y')
+            picker.locator('.tds-date-picker-month').get_by_role(
+                'button', name=label, exact=True).click(timeout=2000)
+            picker.get_by_text(label, exact=True).wait_for(state='visible', timeout=2000)
+    if field.input_value().strip() in accepted:
+        print('    Verified confirmed internship start date')
+    else:
+        print('    Employer did not retain the confirmed internship start date')
+
+
+def set_tesla_availability(page, facts):
+    if urlsplit(page.url).hostname not in {'tesla.com', 'www.tesla.com'}:
+        return
+    if not re.search(r'summer\s+2027', page.title(), re.I):
+        return
+    months = facts.get('tesla_summer_2027_duration_months')
+    full_time = facts.get('tesla_summer_2027_full_time')
+    fields = {}
+    if isinstance(months, int) and 1 <= months <= 7:
+        fields['job.jobInternshipDuration'] = {1: '1_month', 7: '7_months_or_more'}.get(months, f'{months}_months')
+    if isinstance(full_time, bool):
+        fields['job.jobInternshipType'] = 'yes' if full_time else 'no'
+    for name, value in fields.items():
+        control = page.locator(f'select[name="{name}"]:visible')
+        if control.count() == 1:
+            if control.input_value() != value:
+                control.select_option(value=value, timeout=2500)
+            if control.input_value() != value:
+                raise ValueError(f'Tesla did not retain {name}')
+    thesis = facts.get('tesla_summer_2027_thesis_required')
+    if isinstance(thesis, bool):
+        selected = 'yes' if thesis else 'no'
+        radio = page.locator(f'input[name="job.jobInternshipThesis"][value="{selected}"]:visible')
+        if radio.count() == 1 and not radio.is_checked():
+            radio.check(timeout=2500)
+            if not radio.is_checked():
+                raise ValueError('Tesla did not retain thesis/report response')
+
+
+def set_current_city(frame, current_city):
+    widget = frame.locator('[data-test="personal-info-location"] spl-autocomplete[label="City"]:visible')
+    if widget.count() == 1:
+        # SmartRecruiters validates its selected location object. Typing the
+        # city alone leaves the component ng-invalid until a suggestion is chosen.
+        city = widget.locator('input:visible')
+        if city.count() != 1:
+            print('    City autocomplete has no accessible input')
+            return
+        pattern = re.compile(rf'^\s*{re.escape(current_city)}(?:\s*[,(/–-]|\s*$)', re.I)
+        if (pattern.search(city.input_value()) and
+                'ng-valid' in (widget.get_attribute('class') or '').split()):
+            return
+        if city.input_value().strip().casefold() == current_city.casefold():
+            city.fill('', timeout=2000)
+        city.fill(current_city, timeout=2000)
+        # Options can render outside the component's shadow root.
+        options = frame.get_by_role('option', name=pattern)
+        try:
+            options.first.wait_for(state='visible', timeout=3500)
+        except Exception:
+            options = widget.get_by_text(pattern)
+        matches = [option for option in options.all() if option.is_visible()]
+        if len(matches) != 1:
+            print(f'    Found {len(matches)} visible suggestions matching the confirmed city')
+            return
+        matches[0].click(timeout=2500)
+        try:
+            widget.locator('xpath=self::*[contains(concat(" ", normalize-space(@class), " "), " ng-valid ")]').wait_for(
+                state='visible', timeout=2000)
+            print('    Employer accepted confirmed city suggestion')
+        except Exception:
+            print('    City suggestion clicked but employer validation is unresolved')
+        return
+    city = frame.get_by_role('textbox', name=re.compile(r'^city\s*\*?$', re.I))
+    if not city.count():
+        city = frame.locator(
+            'input[name*="city" i]:visible, input[id*="city" i]:visible, '
+            'input[placeholder*="city" i]:visible, input[aria-label*="city" i]:visible')
+    if city.count() == 1 and city.is_visible() and not city.input_value().strip():
+        city.fill(current_city, timeout=2000)
+        option = frame.get_by_role('option', name=re.compile(re.escape(current_city), re.I))
+        if option.count() == 1 and option.is_visible():
+            option.click(timeout=2000)
+        print('    Filled confirmed current city')
+
+
 def apply_confirmed_answers(page):
     # Listings in this workflow come from SimplifyJobs, not employee referrals.
-    source = page.get_by_role('combobox', name='How did you hear about this job?', exact=True)
+    source = page.get_by_role('combobox', name=re.compile(
+        r'^how did you hear about this (?:job|opportunity)\??$', re.I))
     if source.count() == 1 and source.is_visible():
         source.click(timeout=5000)
         job_board = page.get_by_role('option', name='Job Board', exact=True)
@@ -864,8 +1308,85 @@ def apply_confirmed_answers(page):
                 details.fill('SimplifyJobs Summer2027-Internships on GitHub')
         else:
             source.press('Escape')
+    # Lever's TRI form uses a custom radio-card question and may let Autofill
+    # choose LinkedIn by default. Correct that to the actual SimplifyJobs source.
+    for frame in page.frames:
+        try:
+            seen = set()
+            for radio in frame.locator('input[type="radio"][name^="cards"]').all():
+                name = radio.get_attribute('name') or ''
+                if not name or name in seen:
+                    continue
+                seen.add(name)
+                group = frame.locator(f'input[type="radio"][name="{name}"]')
+                prompt = group.first.evaluate("""el => {
+                  for (let n=el, i=0; n && i<9; n=n.parentElement, i++) {
+                    const t=(n.innerText||'').trim();
+                    if (t.length>30 && /\\?/.test(t)) return t;
+                  }
+                  return '';
+                }""")
+                if re.search(r'how did you hear about this internship', prompt, re.I):
+                    other = frame.locator(f'input[type="radio"][name="{name}"][value="Other"]')
+                    if other.count() and not other.first.is_checked():
+                        other.first.check(force=True)
+                    detail_name = name.replace('[field0]', '[field1]')
+                    detail = frame.locator(f'input[name="{detail_name}"]')
+                    if detail.count() == 1 and not detail.first.input_value().strip():
+                        detail.first.fill('SimplifyJobs Summer2027-Internships on GitHub')
+                if (re.search(r'are you a national, citizen, or permanent resident of', prompt, re.I)
+                        and json.loads(Path('candidate-confirmed.json').read_text(encoding='utf-8')).get(
+                            'listed_export_regions_citizen_or_permanent_resident') is False):
+                    no = frame.locator(f'input[type="radio"][name="{name}"][value="No"]')
+                    if no.count() and not no.first.is_checked():
+                        no.first.check(force=True)
+        except Exception:
+            continue
     facts_path = Path('candidate-confirmed.json')
-    facts = json.loads(facts_path.read_text()) if facts_path.exists() else {}
+    facts = json.loads(facts_path.read_text(encoding='utf-8-sig')) if facts_path.exists() else {}
+    set_tesla_availability(page, facts)
+    confirmed_start = str(facts.get('summer_2027_start_date', '')).strip()
+    if confirmed_start.startswith('2027-05-') and urlsplit(page.url).hostname == 'job-boards.greenhouse.io':
+        dates = page.locator('fieldset').filter(has=page.locator(
+            'input[description="Please identify your target internship dates."]'))
+        if dates.count() == 1:
+            summer = dates.get_by_role('checkbox', name=re.compile(
+                r'^Internship\s*-\s*Summer \(May to August\) 2027$', re.I))
+            if summer.count() == 1 and summer.is_visible() and not summer.is_checked():
+                summer.check(timeout=3000)
+                print('    Selected summer 2027 in the target internship dates group')
+    if confirmed_start:
+        try:
+            parsed_start = date.fromisoformat(confirmed_start)
+            for frame in page.frames:
+                try:
+                    start_field = frame.get_by_label(re.compile(
+                        r'^when are you available to start an internship\??$', re.I))
+                    if start_field.count() == 1 and start_field.is_visible() and start_field.is_enabled():
+                        set_internship_start(start_field, parsed_start)
+                        break
+                except Exception as exc:
+                    print(f'    Could not set internship start date ({type(exc).__name__})')
+                    continue
+        except ValueError:
+            print('    Saved internship start date is not ISO-formatted; leaving date field unchanged')
+    current_city = str(facts.get('current_city', '')).strip()
+    if current_city:
+        for frame in page.frames:
+            try:
+                set_current_city(frame, current_city)
+            except Exception as exc:
+                print(f'    Could not complete city widget ({type(exc).__name__})')
+                continue
+    if PHONE:
+        for frame in page.frames:
+            try:
+                phone = frame.get_by_role('textbox', name=re.compile(r'^phone(?: number)?\s*\*?$', re.I))
+                if phone.count() == 1 and phone.is_visible() and not phone.input_value().strip():
+                    phone.fill(PHONE)
+                    print('    Filled confirmed phone number')
+            except Exception:
+                continue
     if facts.get('willing_to_relocate_boston') is True:
         boston = page.get_by_role('combobox', name=re.compile('^This role is based out of our Boston, MA office'))
         if boston.count() == 1:
@@ -925,8 +1446,8 @@ def wait_for_autofill(page, timeout=150):
     deadline = time.monotonic() + timeout
     idle_since = None
     while time.monotonic() < deadline:
-        busy = find(page, r'^\s*autofilling[.\s…]*$', timeout=0,
-                    roles=('button',), match_text=True)
+        busy = any(frame.get_by_role('button', name=re.compile(r'^autofilling[.\s…]*$', re.I))
+                   .count() for frame in page.frames if not frame.is_detached())
         if busy:
             idle_since = None
         elif idle_since is None:
@@ -943,9 +1464,9 @@ def form_signature(page):
     for frame in page.frames:
         try:
             shapes.append(frame.locator('input:visible, select:visible, textarea:visible').evaluate_all(
-                "els => els.map(e => [e.id,e.name,e.type,e.getAttribute('aria-invalid'), e.getAttribute('aria-label'), (e.labels || []).length ? [...e.labels].map(l => l.innerText.trim()).join(' ') : ''])"))
-            shapes.append(frame.locator('h1:visible,h2:visible,[aria-current=step]:visible,[role=alert]:visible').evaluate_all(
-                "els => els.map(e => (e.innerText || e.getAttribute('aria-label') || '').trim().slice(0,180))"))
+                "els => els.filter(e => !e.closest('#jobright-helper-root')).map(e => [e.name,e.type,e.getAttribute('aria-label'), Array.from(e.labels || [], l=>l.innerText.trim()).join(' ')])"))
+            shapes.append(frame.locator('h1:visible,h2:visible,h3:visible,[aria-current=step]:visible').evaluate_all(
+                "els => els.filter(e => !e.closest('#jobright-helper-root')).map(e => (e.innerText || e.getAttribute('aria-label') || '').trim().slice(0,180))"))
         except Exception:
             pass
     # Validation text can change when a Continue click is rejected. Do not
@@ -971,32 +1492,18 @@ def inconsistent_start_date(page):
     return False
 
 
-def application_loop(ctx, page, password, dry_run):
+def application_loop(ctx, page, password, dry_run, job=None):
     """autofill -> continue loop -> submit. Returns 'applied' | 'dry_run' | 'stuck'."""
     page.bring_to_front()
     for step in range(MAX_FORM_STEPS):
+        refresh_jobright(page)
         print(f"    {page.title()} | Application form step {step + 1}: checking sign-in and Autofill", flush=True)
+        if (urlsplit(page.url).hostname in {"tesla.com","www.tesla.com"}
+                and page.get_by_role('checkbox', name=re.compile(r'Tesla.s Arbitration Agreement', re.I)).count()):
+            print('    Tesla requires its arbitration agreement on this step. Applicant review is required.')
+            return "consent_required"
         outcome = application_outcome(page)
         if outcome:
-            if outcome == "captcha_required":
-                # Let the employer validate the current form once. If the
-                # challenge was already completed or was a stale indicator,
-                # this may proceed; an unresolved CAPTCHA remains for the user.
-                submit = find(page, r"^\s*(submit|submit (?:your )?application)\s*$",
-                              timeout=0, roles=("button",), match_text=False)
-                if submit and submit.is_enabled() and not dry_run:
-                    print("    CAPTCHA indicator present; trying the enabled employer Submit once to recheck it")
-                    page.bring_to_front()
-                    clear_jobright_intercept(page)
-                    submit.click(timeout=8000)
-                    deadline = time.monotonic() + 12
-                    while time.monotonic() < deadline:
-                        confirmed = application_outcome(page)
-                        if confirmed and confirmed != "captcha_required":
-                            return confirmed
-                        if confirmed == "captcha_required":
-                            break
-                        page.wait_for_timeout(500)
             return outcome
         if has_text(page, r"are you still with us|session will (?:end|expire)", timeout=0):
             if click(page, r"^\s*continue working\s*$", timeout=5,
@@ -1022,8 +1529,14 @@ def application_loop(ctx, page, password, dry_run):
         verified = complete_email_verification(ctx, page)
         if verified is False:
             return "email_verification_required"
-        if account_step(ctx, page, password) is False:
-            return "consent_required"
+        retry_login = bool(job and job.get("retry_existing_login"))
+        account_result = account_step(ctx, page, password, retry_login)
+        if account_result == "account_advanced":
+            continue
+        if isinstance(account_result, str):
+            return account_result
+        if account_result is False:
+            return "account_signin_required"
         if has_text(page, r"^please review before continuing$", timeout=1):
             print("    employer privacy and interview policy review required")
             return "policy_review_required"
@@ -1053,8 +1566,29 @@ def application_loop(ctx, page, password, dry_run):
         else:
             print('    Autofill unavailable; checking employer navigation')
 
+        # Workday can switch from its Apply Manually chooser to Create Account
+        # during Autofill. Inspect the resulting screen before scanning for Next.
+        if page.locator('input[type=password]:visible').count():
+            account_result = account_step(ctx, page, password, retry_login)
+            if account_result == "account_advanced":
+                continue
+            if isinstance(account_result, str):
+                return account_result
+            if account_result is False:
+                return "account_signin_required"
+
+        if refresh_jobright(page):
+            continue
         apply_confirmed_answers(page)
         missing = missing_required_fields(page)
+        if any(re.search(r"verification code digit|one-time pass code", label, re.I)
+               for label in missing):
+            verified = complete_email_verification(ctx, page)
+            if verified is not True:
+                print("    Employer verification code is still unavailable; leaving this application pending")
+                snap(page, "email_verification_required")
+                return "email_verification_required"
+            continue
         if missing and autofill:
             # A visible Autofill button can finish without populating any of
             # the required fields (seen on Lever). Retry once, then leave the
@@ -1095,9 +1629,15 @@ def application_loop(ctx, page, password, dry_run):
             # Probe a usable Continue button before concluding the fields are
             # truly blocking. Some portals permit optional-looking required
             # controls or update validation only after the first attempt.
-            forward_probe = find(page, r"^\s*(?:save (?:and|&) )?(?:continue(?: to the next page)?|next)\s*$",
+            forward_probe = find(page, FORWARD_ACTION,
                                  timeout=2, roles=("button", "link"), match_text=False)
-            if forward_probe and forward_probe.is_enabled():
+            try:
+                forward_enabled = bool(forward_probe and forward_probe.is_enabled(timeout=1500))
+            except Exception as exc:
+                print(f"    Continue control check timed out; keeping this application open for retry: {exc}")
+                snap(page, "continue_control_timeout")
+                return "continue_disabled"
+            if forward_enabled:
                 print("    Required fields still look blank after Autofill; trying Continue once before classifying them:", missing)
                 before_probe = form_signature(page)
                 page.bring_to_front()
@@ -1126,7 +1666,7 @@ def application_loop(ctx, page, password, dry_run):
             snap(page, "consent_required")
             return "consent_required"
 
-        forward = find(page, r"^\s*(?:save (?:and|&) )?(?:continue(?: to the next page)?|next)\s*$",
+        forward = find(page, FORWARD_ACTION,
                        timeout=7, roles=("button", "link"), match_text=False)
         if forward:
             if not forward.is_enabled():
@@ -1146,7 +1686,7 @@ def application_loop(ctx, page, password, dry_run):
                 return 'continue_no_progress'
             continue                                   # new page -> loop again
 
-        submit = find(page, r"^\s*(submit|submit (?:your )?application)\s*$", timeout=0,
+        submit = find(page, SUBMIT_ACTION, timeout=0,
                       roles=("button",), match_text=False)
         if submit:
             for frame in page.frames:
@@ -1171,27 +1711,136 @@ def application_loop(ctx, page, password, dry_run):
                 return "dry_run"
             page.bring_to_front()
             clear_jobright_intercept(page)
-            submit.click(timeout=8000)
-            print("    clicked: Submit")
-            print("    Waiting for employer confirmation")
-            deadline = time.monotonic() + 25
-            while time.monotonic() < deadline:
-                if urlsplit(page.url).hostname == 'careers.withwaymo.com':
-                    complete_email_verification(ctx, page)
-                outcome = application_outcome(page)
-                if outcome:
-                    return outcome
-                page.wait_for_timeout(500)
-            if has_text(page, r"thank you for (?:your application|applying|submitting)|application (?:has been |was )?(?:successfully )?(?:submitted|received)|we (?:have )?received your application|you have successfully applied|application (?:complete|completed)", timeout=2):
-                return "applied"
-            errors = form_errors(page)
+            if job:
+                # A browser crash after a click can lose the receipt. Hold this
+                # URL until the employer provides a definite outcome.
+                ledger = load_state()
+                ledger[job["url"]] = dict(company=job["company"], title=job["title"],
+                                           status="applied?", last_status="submit_in_progress")
+                save_state(ledger)
+            try:
+                submit.click(timeout=8000)
+                print("    clicked: Submit")
+                print("    Waiting for employer confirmation")
+                deadline = time.monotonic() + 25
+                while time.monotonic() < deadline:
+                    if urlsplit(page.url).hostname == 'careers.withwaymo.com':
+                        complete_email_verification(ctx, page)
+                    outcome = application_outcome(page)
+                    if outcome:
+                        return outcome if outcome != "portal_error" else "applied?"
+                    page.wait_for_timeout(500)
+                errors = form_errors(page)
+            except Exception as error:
+                print(f"    Submit delivery uncertain ({type(error).__name__}).")
+                return "applied?"
             if errors:
                 print('    Employer validation prevented confirmation:', errors)
                 return 'validation_required'
             return "applied?"                          # clicked, but no confirmation text seen
         break
+    print("    Form scan ended. Visible action labels:", _visible_action_labels(page, limit=80))
     snap(page, "stuck_in_form_loop")
     return "stuck"
+
+
+class ListingUnavailable(RuntimeError):
+    """Employer explicitly reports a missing posting."""
+
+
+EMPLOYER_APPLY_RE = (
+    r"^\s*(?:apply(?:\s+now|\s+for\s+this\s+(?:job|position)(?:\s+online)?|\s+online)?"
+    r"(?:\s+apply)?(?:\s*:\s*.+)?|i['’]m interested)\s*[»›→▶]*\s*$"
+)
+
+
+def employer_popup(origin, original_employer, previous_pages):
+    """Identify a newly opened employer page belonging to this handoff."""
+    for candidate in reversed(origin.context.pages):
+        if candidate in previous_pages or candidate.is_closed():
+            continue
+        dest = urlsplit(candidate.url)
+        host = dest.hostname or ""
+        if dest.scheme not in {"https", "http"} or host in {
+                "jobright.ai", "www.jobright.ai", "accounts.google.com", "mail.google.com"}:
+            continue
+        if (candidate.opener() in (origin, original_employer)
+                or host == urlsplit(original_employer.url).hostname):
+            return candidate
+    return None
+
+
+def employer_form_visible(page):
+    for frame in page.frames:
+        try:
+            submit = frame.get_by_role("button", name=re.compile(r"^submit application$", re.I))
+            if submit.first.is_visible():
+                return True
+            fields = frame.locator('form input')
+            if fields.evaluate_all("""els => els.some(el => {
+                const form = el.form;
+                if (!form || form.closest('#jobright-helper-root,header,footer,nav') ||
+                    !form.getClientRects().length || getComputedStyle(form).visibility === 'hidden') return false;
+                return el.type === 'password' || el.autocomplete === 'given-name' ||
+                    (el.type === 'file' && /resume|cv/i.test(el.name + ' ' + el.id)) ||
+                    /application|candidate|apply/i.test(form.id + ' ' + form.className) &&
+                      el.matches('input[type=email], input[type=file], input[autocomplete=name]');
+            })"""):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def enter_employer_application(page, require_apply=False):
+    """Follow a posting's Apply and Workday chooser to the actual employer form."""
+    missing = re.compile(r"^the page you are looking for doesn['’]t exist\.?$", re.I)
+    if page.get_by_text(missing).first.is_visible():
+        raise ListingUnavailable("Employer reports that the requested page does not exist")
+    workday_listing = page.locator('a[data-uxi-element-id="Apply_adventureButton"]:visible')
+    manual_re = r"^\s*apply manually\s*$"
+    chooser = find(page, manual_re, timeout=0, match_text=False)
+    if not chooser:
+        if workday_listing.count():
+            action = workday_listing.first
+        elif require_apply and not employer_form_visible(page):
+            action = find(page, EMPLOYER_APPLY_RE, timeout=7, match_text=False)
+            if not action:
+                if employer_form_visible(page):
+                    return page
+                raise RuntimeError(f"Employer Apply control was not found. Visible actions: {_visible_action_labels(page)}")
+        else:
+            return page
+        previous_pages = set(page.context.pages)
+        original_url = page.url
+        action.click(timeout=10000)
+        print("    clicked employer posting Apply", flush=True)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            popup = employer_popup(page, page, previous_pages)
+            if popup:
+                page = popup
+                break
+            if not page.is_closed() and (page.url != original_url or employer_form_visible(page)
+                    or find(page, manual_re, timeout=0, match_text=False)):
+                break
+            time.sleep(0.25)
+        page.wait_for_load_state("domcontentloaded", timeout=15000)
+        chooser = find(page, manual_re, timeout=4, match_text=False)
+    if chooser:
+        previous_pages = set(page.context.pages)
+        clear_jobright_intercept(page)
+        chooser.click(timeout=8000)
+        print("    clicked employer Apply Manually chooser", flush=True)
+        for _ in range(12):
+            popup = employer_popup(page, page, previous_pages)
+            if popup:
+                page = popup
+                break
+            if employer_form_visible(page):
+                break
+            time.sleep(0.25)
+    return page
 
 
 def process_job(ctx, list_page, job, password, dry_run):
@@ -1209,41 +1858,28 @@ def process_job(ctx, list_page, job, password, dry_run):
         job_tab = ctx.new_page()
         job_tab.goto(job["url"], wait_until="domcontentloaded", timeout=20000)
     job_tab.wait_for_load_state("domcontentloaded")
+    refresh_jobright(job_tab)
+    if ("403" in job_tab.title() and job_tab.get_by_text(
+            re.compile(r"your request has been blocked", re.I)).first.is_visible()):
+        print("    Employer explicitly denied this listing request (HTTP 403)")
+        return 'portal_access_denied', [job_tab]
 
     print("    Opening Jobright and preparing a tailored resume")
     resume_tab = jobright_resume_flow(job_tab, job)
     apply_tab = job_tab
-    apply_tab_preopened = False
     if resume_tab is None:
         # Some ATS pages only expose Jobright after opening their application
         # form. Open Apply, then retry the custom-resume flow on that page. Never
         # continue to Autofill or Submit unless a custom resume is generated.
-        apply_control = find(job_tab, r"^\s*(?:apply|apply now|apply for this position)\s*$",
-                             timeout=4, roles=("button", "link"), match_text=False)
-        if not apply_control:
-            return "no_jobright_panel", [job_tab]
-        print("    Jobright was unavailable on the listing; opening employer Apply to retry")
+        print("    Checking the employer Apply route for the custom-resume editor")
         try:
-            existing_pages = set(ctx.pages)
-            href = apply_control.get_attribute("href")
-            if apply_control.get_attribute("target") == "_self" and href:
-                job_tab.goto(href, wait_until="domcontentloaded", timeout=20000)
-                apply_tab = job_tab
-            else:
-                apply_control.click(timeout=10000)
-                deadline = time.monotonic() + 8
-                while time.monotonic() < deadline:
-                    new_tab = next((page for page in ctx.pages
-                                    if page not in existing_pages and not page.is_closed()), None)
-                    if new_tab:
-                        apply_tab = new_tab
-                        break
-                    job_tab.wait_for_timeout(250)
-                if apply_tab is job_tab:
-                    apply_tab.wait_for_load_state("domcontentloaded", timeout=10000)
-            apply_tab.wait_for_timeout(800)
+            apply_tab = enter_employer_application(job_tab, require_apply=True)
+            apply_tab.bring_to_front()
             resume_tab = jobright_resume_flow(apply_tab, job)
-            apply_tab_preopened = True
+        except ListingUnavailable as error:
+            print(f"    {error}", flush=True)
+            snap(job_tab, "listing_unavailable")
+            return "listing_unavailable", [job_tab]
         except Exception as error:
             print(f"    Employer Apply fallback failed: {str(error).splitlines()[0]}")
             snap(apply_tab, "employer_apply_fallback_failed")
@@ -1255,6 +1891,7 @@ def process_job(ctx, list_page, job, password, dry_run):
     print("    Opening the employer application form")
     try:
         dismiss_jobright_survey(resume_tab)
+        previous_pages = set(ctx.pages)
         continued = click(resume_tab, r"^continue to autofill$", timeout=15,
                           label="Continue to Autofill")
         if not continued:
@@ -1262,36 +1899,32 @@ def process_job(ctx, list_page, job, password, dry_run):
             continued = click(resume_tab, r"^continue to autofill$", timeout=15,
                               label="Continue to Autofill retry")
         if continued:
-            on_form = find(apply_tab, r"^submit application$", timeout=3,
-                           roles=("button",), match_text=False)
-            if not apply_tab_preopened and not on_form:
-                apply_control = find(job_tab, r"^\s*(?:apply(?: now| for this (?:job|position))?(?:\s*:\s*.+)?|i['’]m interested)\s*$", timeout=10,
-                                     match_text=False)
-                if not apply_control:
-                    raise RuntimeError("employer application control not found")
-                if apply_control.get_attribute("target") == "_self" and apply_control.get_attribute("href"):
-                    job_tab.goto(apply_control.evaluate("link => link.href"), wait_until="domcontentloaded",
-                                 timeout=20000)
-                else:
-                    existing_pages = set(ctx.pages)
-                    apply_control.click(timeout=8000)
-                    deadline = time.monotonic() + 5
-                    while time.monotonic() < deadline:
-                        new_tab = next((page for page in ctx.pages if page not in existing_pages), None)
-                        if new_tab:
-                            apply_tab = new_tab
-                            break
-                        job_tab.wait_for_timeout(250)
+            # Continue to Autofill can open the application in a new tab on
+            # its own. Inspect that tab before searching the old listing again.
+            for _ in range(12):
+                popup = employer_popup(resume_tab, apply_tab, previous_pages)
+                if popup:
+                    apply_tab = popup
+                    print("    Following employer tab opened by Continue to Autofill", flush=True)
+                    break
+                time.sleep(0.25)
+            apply_tab.bring_to_front()
+            accept_authorized_cookie_prompt(apply_tab)
+            apply_tab = enter_employer_application(apply_tab, require_apply=True)
         else:
             snap(resume_tab, "custom_resume_not_ready")
             return "custom_resume_not_ready", [job_tab, resume_tab]
         apply_tab.wait_for_load_state("domcontentloaded")
+    except ListingUnavailable as error:
+        print(f"    {error}", flush=True)
+        snap(apply_tab, "listing_unavailable")
+        return "listing_unavailable", list(dict.fromkeys([apply_tab, resume_tab, job_tab]))
     except Exception as e:
         print(f"    apply-now problem: {e}")
-        snap(job_tab, "apply_now_problem")
-        return "no_apply_now", [job_tab]
+        snap(apply_tab, "apply_now_problem")
+        return "no_apply_now", list(dict.fromkeys([apply_tab, resume_tab, job_tab]))
 
-    status = application_loop(ctx, apply_tab, password, dry_run)
+    status = application_loop(ctx, apply_tab, password, dry_run, job=job)
     return status, list(dict.fromkeys([apply_tab, resume_tab, job_tab]))
 
 
@@ -1313,10 +1946,16 @@ def main():
     ap.add_argument("--limit", type=int, default=10)
     ap.add_argument("--revisit-attempts", type=int, default=MAX_REVISITS,
                     help="revisit retryable stalled jobs this many times after the first attempt (default: 3)")
-    ap.add_argument("--recent", action="store_true", help="only unattempted listings marked 0d or 1d")
+    ap.add_argument("--recent", action="store_true",
+                    help="only unattempted listings marked 0d, 1d, or 2d (since the last run)")
     ap.add_argument("--url", help="run one exact listing URL, including a previously failed attempt")
     ap.add_argument("--queue", help="retry listings from a saved JSON queue; skip confirmed or uncertain submissions")
+    ap.add_argument("--review-held", action="store_true", help="also recheck queued CAPTCHA, consent and verification holds")
     ap.add_argument("--dry-run", action="store_true", help="do everything except press Submit")
+    ap.add_argument("--stop-on-unconfirmed", action="store_true",
+                    help="retry the current job first, then stop rather than moving to another unconfirmed application")
+    ap.add_argument("--close-tabs-after-each", action="store_true",
+                    help="close every job tab after recording its outcome to keep browser memory low")
     args = ap.parse_args()
     if args.revisit_attempts < 0:
         ap.error("--revisit-attempts must be zero or greater")
@@ -1335,7 +1974,8 @@ def main():
         recent_jobs = []
         for job in sorted(todo, key=lambda item: item["age"] != "0d"):
             role = (job["company"].casefold(), job["title"].casefold())
-            if job["age"] in ("0d", "1d") and role not in seen_roles:
+            if (job["age"] in ("0d", "1d", "2d") and role not in seen_roles
+                    and not needs_work_authorization_review(job)):
                 recent_jobs.append(job)
                 seen_roles.add(role)
         todo = recent_jobs
@@ -1364,14 +2004,22 @@ def main():
                 continue
             if status == 'retry_pending':
                 retryable = (last_status in REVISITABLE_STATUSES
-                             or retryable_autofill_intercept(last_status))
+                             or retryable_autofill_intercept(last_status)
+                             or retryable_transient_error(last_status))
             else:
-                retryable = status is None or status in REVISITABLE_STATUSES or retryable_autofill_intercept(status)
-            if retryable:
+                retryable = (status is None or status in REVISITABLE_STATUSES
+                             or retryable_autofill_intercept(status)
+                             or retryable_transient_error(status))
+            if retryable or (args.review_held and last_status in {
+                    'captcha_required', 'consent_required', 'email_verification_required', 'account_signin_required',
+                    'portal_access_denied'}):
+                live[job['url']]['retry_existing_login'] = last_status in {'account_signin_required','consent_required'}
                 todo.append(live[job['url']])
             else:
-                # Do not restart applications that reached applicant answers,
-                # legal acknowledgments, CAPTCHA, validation, or uncertain Submit.
+                # CAPTCHA, legal acknowledgment, validation and uncertain Submit
+                # remain held. Required-answer pages may be revisited safely:
+                # Autofill and confirmed-answer helpers run again, but never infer
+                # missing candidate facts.
                 held += 1
         if held:
             print(f"    Holding {held} confirmed, uncertain, CAPTCHA, consent, or answer-blocked listing(s) from the queue")
@@ -1436,6 +2084,7 @@ def main():
             "consent_required": "A required legal or privacy checkbox needs the applicant's acknowledgment.",
             "email_verification_required": "The employer verification code could not be matched or accepted.",
             "google_sign_in_required": "Google sign-in did not return to the employer portal.",
+            "account_signin_required": "The employer rejected or did not complete sign-in; correct credentials or account recovery are required.",
             "autofill_unavailable": "Jobright's Autofill button was unavailable.",
             "autofill_timeout": "Jobright still showed Autofilling when the wait expired.",
             "required_answers_needed": "Required fields remained blank after one Autofill retry.",
@@ -1447,6 +2096,7 @@ def main():
         batch = todo[:args.limit]
         tabs_by_url = {}
         last_status_by_url = {}
+        reconnects = 0
         for revisit in range(args.revisit_attempts + 1):
             if not batch:
                 break
@@ -1457,6 +2107,7 @@ def main():
                 print(f"\n[{n}/{len(batch)}] {job['company']} - {job['title']} (attempt {attempt}/{args.revisit_attempts + 1})")
                 tabs = tabs_by_url.get(job["url"], [])
                 prior_status = last_status_by_url.get(job["url"])
+                initial_pages = set(ctx.pages)
                 try:
                     list_page = ensure_list_page(list_page)
                     employer_page = next((t for t in tabs if not t.is_closed()
@@ -1468,20 +2119,106 @@ def main():
                         print("    Rechecking the existing employer page before continuing")
                         employer_page.bring_to_front()
                         employer_page.wait_for_timeout(1200)
-                        status = application_loop(ctx, employer_page, password, args.dry_run)
+                        employer_page = enter_employer_application(employer_page)
+                        status = application_loop(ctx, employer_page, password, args.dry_run, job=job)
                         tabs = list(dict.fromkeys([employer_page, *tabs]))
                     else:
                         status, tabs = process_job(ctx, list_page, job, password, args.dry_run)
+                except ListingUnavailable:
+                    status = "listing_unavailable"
                 except Exception as e:
                     status = f"error: {e}"
-                    snap(list_page, "exception")
+                if (not browser.is_connected() or "failed to open a new tab" in status.lower()
+                        or ("target page, context or browser has been closed" in status.lower()
+                            and (list_page.is_closed() or not port_open()))):
+                    saved = load_state().get(job["url"], {})
+                    if saved.get("status") in {"applied?", "applied", "already_applied"}:
+                        status = saved["status"]
+                    if reconnects >= 2:
+                        print("    Browser recovery limit reached. Remaining records preserved.")
+                        return
+                    reconnects += 1
+                    try:
+                        if not port_open():
+                            launch_chrome(debug=True)
+                        for _ in range(30):
+                            if port_open():
+                                break
+                            time.sleep(1)
+                        browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{DEBUG_PORT}", timeout=15000)
+                        ctx = browser.contexts[0]
+                        list_page = ensure_list_page(None)
+                    except Exception as error:
+                        print(f"    Browser reconnection failed ({type(error).__name__}). Remaining records preserved.")
+                        return
+                    tabs_by_url.clear()
+                    tabs = []
+                    initial_pages = set(ctx.pages)
+                    if status not in {"applied?", "applied", "already_applied"}:
+                        status = "error: browser disconnected; retry after reconnect timeout"
+                    print("    Reconnected to the automation profile")
+                opened = [t for t in ctx.pages if t not in initial_pages and t != list_page]
+                tabs = list(dict.fromkeys([*tabs, *opened]))
                 print(f"    => {status}")
+                proof = next((t for t in tabs if not t.is_closed() and
+                              urlsplit(t.url).hostname not in {'jobright.ai','github.com','mail.google.com','accounts.google.com'}), None)
+                if proof is None:
+                    proof = next((t for t in tabs if not t.is_closed()), None)
+                tag = snap(proof, job['company'] + '_' + job['title'] + '_' + status.split(':',1)[0])
+                with Path('application-evidence.md').open('a', encoding='utf-8') as evidence:
+                    evidence.write(f"\n### {job['company']} — {job['title']}\n\n")
+                    evidence.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} · attempt {attempt} · {status.splitlines()[0]}\n\n")
+                    if tag:
+                        evidence.write(f"[Screenshot](debug/{tag}.png)")
+                        if (DEBUG_DIR / f"{tag}.html").exists():
+                            evidence.write(f" · [Page structure](debug/{tag}.html)")
+                        evidence.write('\n\n')
+                    else:
+                        evidence.write("No application page was available for capture.\n\n")
+                    if proof and tag and status not in {'applied','already_applied'}:
+                        evidence.write("Visible controls: " + ', '.join(_visible_action_labels(proof, 70)) + "\n\n")
+                        evidence.write("Employer validation: " + (', '.join(form_errors(proof)) or 'No message detected') + "\n")
+                session_lost = (retryable_transient_error(status) and any(
+                    marker in status.casefold() for marker in (
+                        "target page, context or browser has been closed",
+                        "browsercontext.new_page")))
+                will_revisit = (status in REVISITABLE_STATUSES or retryable_autofill_intercept(status)
+                                or retryable_transient_error(status)) and revisit < args.revisit_attempts
+                if session_lost:
+                    # A closed CDP context invalidates the whole batch. Do not
+                    # stamp every remaining job with the same infrastructure
+                    # error or churn through futile revisit passes.
+                    will_revisit = False
+                if status not in ("applied", "already_applied", "dry_run"):
+                    # Keep the employer page with the form/challenge for manual
+                    # review, while closing duplicate Jobright and stale retry
+                    # tabs created by earlier passes for this same listing.
+                    keep = next((t for t in tabs if not t.is_closed()
+                                 and urlsplit(t.url).hostname not in {
+                                     "github.com", "raw.githubusercontent.com", "jobright.ai",
+                                     "mail.google.com", "accounts.google.com"}), None)
+                    if keep is None:
+                        keep = next((t for t in tabs if not t.is_closed()), None)
+                    for old_tab in tabs:
+                        if old_tab is not keep:
+                            try:
+                                old_tab.close()
+                            except Exception:
+                                pass
+                    tabs = [keep] if keep is not None else []
+                if args.close_tabs_after_each:
+                    for job_tab in tabs:
+                        try:
+                            if job_tab and not job_tab.is_closed():
+                                job_tab.close()
+                        except Exception:
+                            pass
+                    tabs = []
                 tabs_by_url[job["url"]] = tabs
                 last_status_by_url[job["url"]] = status
-                will_revisit = (status in REVISITABLE_STATUSES or retryable_autofill_intercept(status)) and revisit < args.revisit_attempts
                 if status not in ("applied", "already_applied", "dry_run"):
                     suffix = f" Will revisit after the other applications (attempt {attempt}/{args.revisit_attempts + 1})." if will_revisit else ""
-                    print(f"    Left any opened application tabs available. {open_tab_reasons.get(status, 'The run encountered the error shown above.')}{suffix}")
+                    print(f"    {status}. {open_tab_reasons.get(status, '').split(';')[0]}{suffix}")
                 if not args.dry_run:
                     state = load_state()
                     state[job["url"]] = dict(status="retry_pending" if will_revisit else status,
@@ -1500,6 +2237,16 @@ def main():
                             t.close()
                         except Exception:
                             pass
+                if args.stop_on_unconfirmed and status not in ("applied", "already_applied"):
+                    print("    Stop-on-unconfirmed is active; no next application will start until this job is confirmed.")
+                    retry_batch.clear()
+                    batch = []
+                    break
+                if session_lost:
+                    print("    Browser session was lost; stopping this batch so untouched jobs keep their previous state.")
+                    retry_batch.clear()
+                    batch = []
+                    break
             batch = retry_batch
         print("\nDone. Results in applied.json, screenshots of failures in ./debug/")
 

@@ -16,3 +16,10 @@ resume-*.json
 retry-*.json
 tab-audit.*
 
+
+.env
+.env.*
+*.log
+*.log.*
+browser-profile/
+storage-state*.json
