@@ -13,6 +13,7 @@ Add your base resumes to Jobright. Configure resume_prefix in candidate.json to 
 | --url URL | Work on one specific listing |
 | --recent | Limit selection to recently posted, unattempted listings |
 | --queue PATH | Process a saved retry queue |
+| --retry-failed | Retry retryable failures recorded in applied.json; normal runs skip every recorded listing |
 | --review-held | Recheck queued applications held for CAPTCHA, consent, or verification |
 | --revisit-attempts N | Limit retries after an initial stalled attempt |
 | --stop-on-unconfirmed | Stop the batch after an application stays unconfirmed |

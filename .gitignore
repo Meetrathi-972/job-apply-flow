@@ -1,10 +1,12 @@
-﻿__pycache__/
+__pycache__/
 *.py[cod]
 .venv/
 venv/
 candidate.json
 candidate-confirmed.json
 applied.json
+applied.tmp
+application-evidence.md
 debug/
 chrome-job-bot-profile/
 application-run.log
