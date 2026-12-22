@@ -34,7 +34,7 @@ SECTIONS = ["Software Engineering Internship Roles",
 
 CANDIDATE_CONFIG_FILE = Path("candidate.json")
 try:
-    CANDIDATE = json.loads(CANDIDATE_CONFIG_FILE.read_text(encoding="utf-8"))
+    CANDIDATE = json.loads(CANDIDATE_CONFIG_FILE.read_text(encoding="utf-8-sig"))
 except FileNotFoundError:
     CANDIDATE = {}
 except (json.JSONDecodeError, OSError) as exc:
@@ -97,16 +97,99 @@ def retryable_transient_error(status):
     ))
 
 
+HELD_STATUSES = {"captcha_required", "consent_required", "email_verification_required",
+                 "account_signin_required", "portal_access_denied"}
+
+
+def should_retry(record, review_held=False):
+    """Decide whether a recorded (or missing) attempt can safely be tried again."""
+    status = record.get("status")
+    last_status = record.get("last_status", status)
+    if status in ("applied", "already_applied", "applied?"):
+        return False
+    current = last_status if status == "retry_pending" else status
+    return (current is None or current in REVISITABLE_STATUSES
+            or retryable_autofill_intercept(current) or retryable_transient_error(current)
+            or (review_held and last_status in HELD_STATUSES))
+
+
 def needs_work_authorization_review(job):
-    """Hold listings explicitly located outside the candidate's confirmed U.S. work scope."""
-    location = str(job.get("location", "")).casefold()
-    canada = any(marker in location for marker in (
-        "canada", "toronto, on", "montreal, qc", "vancouver, bc", "calgary, ab",
-    ))
-    uk = bool(re.search(
-        r"\b(?:uk|united kingdom)\b|england|scotland|wales|northern ireland|"
-        r"london|new mills|pontyclun|miskin|dundee|londonderry", location))
-    return canada or uk
+    """Hold listings whose every location is in Canada or the UK (outside the U.S. work scope)."""
+    places = [p.strip() for p in str(job.get("location", "")).split(";") if p.strip()]
+    outside = re.compile(
+        r"\b(?:canada|uk|united kingdom|england|scotland|wales|northern ireland)$|"
+        r"^(?:toronto, on|montreal, qc|vancouver, bc|calgary, ab|london)$", re.I)
+    return bool(places) and all(outside.search(place) for place in places)
+
+
+def filter_terms(value):
+    """Split a comma-separated filter into lowercase terms."""
+    return [term.strip().casefold() for term in (value or "").split(",") if term.strip()]
+
+
+def matches_any(text, terms):
+    """Match whole words or phrases, so "AI" does not match "Maintenance"."""
+    return any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text.casefold()) for term in terms)
+
+
+def job_allowed(job, args):
+    """Apply the --title/--location/--company style filters to one listing."""
+    for field in ("title", "location", "company"):
+        wanted = filter_terms(getattr(args, field))
+        blocked = filter_terms(getattr(args, f"exclude_{field}"))
+        if wanted and not matches_any(job[field], wanted):
+            return False
+        if blocked and matches_any(job[field], blocked):
+            return False
+    host = (urlsplit(job["url"]).hostname or "").casefold()
+    if any(site in host for site in filter_terms(args.skip_sites)):
+        return False
+    return args.include_canada_uk or not needs_work_authorization_review(job)
+
+
+ANSWERS_FILE = Path("candidate-confirmed.json")
+ANSWER_TYPES = {
+    "school": str, "highest_completed_degree": str, "gpa": (str, int, float),
+    "current_city": str, "summer_2027_start_date": str,
+    "willing_to_relocate_boston": bool, "currently_holds_opt": bool,
+    "active_interviews_or_offers_affecting_timeline": bool,
+    "listed_export_regions_citizen_or_permanent_resident": bool,
+    "spouse_or_child_government_employment_last_5_years": bool,
+    "tesla_summer_2027_duration_months": int, "tesla_summer_2027_full_time": bool,
+    "tesla_summer_2027_thesis_required": bool,
+}
+
+
+def load_confirmed_answers():
+    """Read the applicant's optional answers; null and blank mean "not answered"."""
+    if not ANSWERS_FILE.exists():
+        return {}
+    data = json.loads(ANSWERS_FILE.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    return {key: value for key, value in data.items()
+            if value is not None and not (isinstance(value, str) and not value.strip())}
+
+
+def answer_problems(facts):
+    """Describe answers the bot would ignore or misuse."""
+    problems = []
+    for key, value in facts.items():
+        expected = ANSWER_TYPES.get(key)
+        if expected is None:
+            problems.append(f"{key}: unknown setting")
+        elif expected is bool and not isinstance(value, bool):
+            problems.append(f"{key}: use true, false or null without quotes")
+        elif expected is not bool and (isinstance(value, bool) or not isinstance(value, expected)):
+            problems.append(f"{key}: use " + ("a whole number" if expected is int else "text in quotes"))
+        elif key == "tesla_summer_2027_duration_months" and not 1 <= value <= 7:
+            problems.append(f"{key}: use 1 to 7 (7 means 7 or more)")
+        elif key == "summer_2027_start_date":
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                problems.append(f"{key}: use YYYY-MM-DD, for example 2027-05-24")
+    return problems
 # ----------------------------------------------------------------------------
 
 
@@ -155,8 +238,11 @@ def fetch_jobs():
                      if "simplify.jobs" not in h]
             if not links:
                 continue
+            # Multi-location cells use <br> inside <details>; keep them separate.
+            places = re.sub(r"<summary>.*?</summary>", "", tds[2], flags=re.S)
+            places = re.split(r"<br\s*/?>", places)
             jobs.append(dict(section=sec, company=company, title=strip(tds[1]),
-                             location=strip(tds[2]), age=strip(tds[4]), url=links[0]))
+                             location="; ".join(p for p in map(strip, places) if p), age=strip(tds[4]), url=links[0]))
     return jobs
 
 
@@ -253,11 +339,11 @@ def accept_authorized_cookie_prompt(page):
     return False
 
 
-FORWARD_ACTION = r"^\s*(?:(?:save\s*(?:and|&)\s*)?(?:continue(?: to (?:the )?next (?:page|step))?|next(?: step| page)?))\s*(?:[▶►›»→❯]+)?\s*$"
-SUBMIT_ACTION = r"^\s*submit(?: (?:your |my )?application)?\s*(?:[▶►›»→❯]+)?\s*$"
+FORWARD_ACTION = r"^\s*(?:(?:save\s*(?:and|&)\s*)?(?:continue(?: to (?:the )?next (?:page|step))?|next(?: step| page)?|review(?: (?:my |your )?application)?))\s*(?:[▶►›»→❯]+)?\s*$"
+SUBMIT_ACTION = r"^\s*(?:submit(?: (?:your |my )?application)?(?: now)?|send (?:your |my )?application)\s*(?:[▶►›»→❯]+)?\s*$"
 
 
-def find(page, pattern, timeout=8, roles=("button", "link"), match_text=True):
+def find(page, pattern, timeout=8, roles=("button", "link"), match_text=True, include_disabled=False):
     """Find first visible element whose accessible name / text matches regex, in the page AND all iframes
     (extension panels are often iframes / shadow DOM; Playwright pierces open shadow DOM)."""
     rx = re.compile(pattern, re.I)
@@ -271,7 +357,7 @@ def find(page, pattern, timeout=8, roles=("button", "link"), match_text=True):
                 for loc in cands:
                     for i in range(loc.count()):
                         el = loc.nth(i)
-                        if el.is_visible() and not _disabled_for_action(el):
+                        if el.is_visible() and (include_disabled or not _disabled_for_action(el)):
                             return el
             except Exception:
                 pass
@@ -446,7 +532,10 @@ def select_base_resume(tab, job):
             selector.click(timeout=5000)
             option.wait_for(state="visible", timeout=10000)
         option.first.click(timeout=5000)
-    selector.filter(has_text=filename).wait_for(state="visible", timeout=30000)
+    # Locators are lazy: `selector` may still be filtered on the "Your resume"
+    # placeholder, which disappears once a resume is chosen. Query again.
+    frame.locator(".ant-select-selector:visible").filter(has_text=filename).first.wait_for(
+        state="visible", timeout=30000)
     print(f"    Selected base resume: {filename}")
     return True
 
@@ -615,6 +704,10 @@ def jobright_resume_flow(tab, job):
         # If analysis failed, one Back-and-retry pass is handled by
         # jobright_generate_button. Never continue toward Submit without a
         # completed Jobright resume.
+        if not any(frame.locator('#jobright-helper-root, #jobright-helper-id').count()
+                   for frame in tab.frames if not frame.is_detached()):
+            print("    No Jobright panel on this page. Check that the extension is installed, enabled and "
+                  "signed in inside the bot's Chrome profile (python apply_bot.py setup).")
         snap(tab, "no_generate_custom_resume")
         return None
     generate.click(timeout=12000)
@@ -1134,9 +1227,10 @@ def application_outcome(page):
     if re.search(r'already received your application|application is on file', content, re.I):
         return 'already_applied'
     if re.search(
-            r'close application submitted dialog|application(?: has been)? submitted(?: successfully)?\b|'
+            r'close application submitted dialog|application (?:has been|was) (?:successfully )?submitted\b|'
+            r'application submitted(?: successfully)?[ \t]*[.!\"]*[ \t]*$|'
             r'application .*submitted successfully|thank you for (?:your application|applying|submitting)|'
-            r'we (?:have )?received your application|you have successfully applied', content, re.I):
+            r'we (?:have )?received your application|you have successfully applied', content, re.I | re.M):
         return 'applied'
     if re.search(r'We are sorry\s*,?\s*but something went wrong', content, re.I):
         return 'portal_error'
@@ -1152,6 +1246,12 @@ def application_outcome(page):
             except Exception:
                 pass
     return None
+
+
+def claims_applied_on_open_form(page, outcome):
+    """Confirmation wording beside a live Submit button is page copy, not a receipt."""
+    return outcome == 'applied' and find(
+        page, SUBMIT_ACTION, timeout=0, roles=("button",), match_text=False) is not None
 
 
 def complete_ukg_profile(page):
@@ -1295,6 +1395,7 @@ def set_current_city(frame, current_city):
 
 
 def apply_confirmed_answers(page):
+    facts = load_confirmed_answers()
     # Listings in this workflow come from SimplifyJobs, not employee referrals.
     source = page.get_by_role('combobox', name=re.compile(
         r'^how did you hear about this (?:job|opportunity)\??$', re.I))
@@ -1335,15 +1436,13 @@ def apply_confirmed_answers(page):
                     if detail.count() == 1 and not detail.first.input_value().strip():
                         detail.first.fill('SimplifyJobs Summer2027-Internships on GitHub')
                 if (re.search(r'are you a national, citizen, or permanent resident of', prompt, re.I)
-                        and json.loads(Path('candidate-confirmed.json').read_text(encoding='utf-8')).get(
+                        and facts.get(
                             'listed_export_regions_citizen_or_permanent_resident') is False):
                     no = frame.locator(f'input[type="radio"][name="{name}"][value="No"]')
                     if no.count() and not no.first.is_checked():
                         no.first.check(force=True)
         except Exception:
             continue
-    facts_path = Path('candidate-confirmed.json')
-    facts = json.loads(facts_path.read_text(encoding='utf-8-sig')) if facts_path.exists() else {}
     set_tesla_availability(page, facts)
     confirmed_start = str(facts.get('summer_2027_start_date', '')).strip()
     if confirmed_start.startswith('2027-05-') and urlsplit(page.url).hostname == 'job-boards.greenhouse.io':
@@ -1503,7 +1602,7 @@ def application_loop(ctx, page, password, dry_run, job=None):
             print('    Tesla requires its arbitration agreement on this step. Applicant review is required.')
             return "consent_required"
         outcome = application_outcome(page)
-        if outcome:
+        if outcome and not claims_applied_on_open_form(page, outcome):
             return outcome
         if has_text(page, r"are you still with us|session will (?:end|expire)", timeout=0):
             if click(page, r"^\s*continue working\s*$", timeout=5,
@@ -1656,6 +1755,10 @@ def application_loop(ctx, page, password, dry_run, job=None):
                     continue
                 missing = missing_required_fields(page)
                 print("    Continue did not advance; employer validation:", form_errors(page))
+            if missing and required_consent_missing(page):
+                print("    Required legal/privacy consent is unchecked; leaving it for the applicant. Blank:", missing)
+                snap(page, "consent_required")
+                return "consent_required"
             if missing:
                 print("    Required answers remain missing after the Continue probe; leaving this application open:", missing)
                 snap(page, "required_answers_needed")
@@ -1718,6 +1821,7 @@ def application_loop(ctx, page, password, dry_run, job=None):
                 ledger[job["url"]] = dict(company=job["company"], title=job["title"],
                                            status="applied?", last_status="submit_in_progress")
                 save_state(ledger)
+            wording_before_submit = application_outcome(page) == 'applied'
             try:
                 submit.click(timeout=8000)
                 print("    clicked: Submit")
@@ -1727,6 +1831,8 @@ def application_loop(ctx, page, password, dry_run, job=None):
                     if urlsplit(page.url).hostname == 'careers.withwaymo.com':
                         complete_email_verification(ctx, page)
                     outcome = application_outcome(page)
+                    if wording_before_submit and claims_applied_on_open_form(page, outcome):
+                        outcome = None
                     if outcome:
                         return outcome if outcome != "portal_error" else "applied?"
                     page.wait_for_timeout(500)
@@ -1738,6 +1844,11 @@ def application_loop(ctx, page, password, dry_run, job=None):
                 print('    Employer validation prevented confirmation:', errors)
                 return 'validation_required'
             return "applied?"                          # clicked, but no confirmation text seen
+        for pattern, status in ((SUBMIT_ACTION, "submit_disabled"), (FORWARD_ACTION, "continue_disabled")):
+            if find(page, pattern, timeout=0, roles=("button",), match_text=False, include_disabled=True):
+                print(f"    {status}. Validation:", form_errors(page))
+                snap(page, status)
+                return status
         break
     print("    Form scan ended. Visible action labels:", _visible_action_labels(page, limit=80))
     snap(page, "stuck_in_form_loop")
@@ -1867,6 +1978,7 @@ def process_job(ctx, list_page, job, password, dry_run):
     print("    Opening Jobright and preparing a tailored resume")
     resume_tab = jobright_resume_flow(job_tab, job)
     apply_tab = job_tab
+    already_applied_through = False
     if resume_tab is None:
         # Some ATS pages only expose Jobright after opening their application
         # form. Open Apply, then retry the custom-resume flow on that page. Never
@@ -1874,6 +1986,7 @@ def process_job(ctx, list_page, job, password, dry_run):
         print("    Checking the employer Apply route for the custom-resume editor")
         try:
             apply_tab = enter_employer_application(job_tab, require_apply=True)
+            already_applied_through = True
             apply_tab.bring_to_front()
             resume_tab = jobright_resume_flow(apply_tab, job)
         except ListingUnavailable as error:
@@ -1905,12 +2018,14 @@ def process_job(ctx, list_page, job, password, dry_run):
                 popup = employer_popup(resume_tab, apply_tab, previous_pages)
                 if popup:
                     apply_tab = popup
+                    already_applied_through = False
                     print("    Following employer tab opened by Continue to Autofill", flush=True)
                     break
                 time.sleep(0.25)
             apply_tab.bring_to_front()
             accept_authorized_cookie_prompt(apply_tab)
-            apply_tab = enter_employer_application(apply_tab, require_apply=True)
+            # The fallback above already clicked Apply; do not demand a second one.
+            apply_tab = enter_employer_application(apply_tab, require_apply=not already_applied_through)
         else:
             snap(resume_tab, "custom_resume_not_ready")
             return "custom_resume_not_ready", [job_tab, resume_tab]
@@ -1950,7 +2065,18 @@ def main():
                     help="only unattempted listings marked 0d, 1d, or 2d (since the last run)")
     ap.add_argument("--url", help="run one exact listing URL, including a previously failed attempt")
     ap.add_argument("--queue", help="retry listings from a saved JSON queue; skip confirmed or uncertain submissions")
-    ap.add_argument("--review-held", action="store_true", help="also recheck queued CAPTCHA, consent and verification holds")
+    ap.add_argument("--retry-failed", action="store_true",
+                    help="retry safely retryable failures recorded in applied.json (normal runs skip them)")
+    ap.add_argument("--review-held", action="store_true", help="with --queue or --retry-failed, also recheck CAPTCHA, consent and verification holds")
+    for field in ("title", "location", "company"):
+        ap.add_argument(f"--{field}", metavar="TERMS",
+                        help=f"only listings whose {field} contains one of these comma-separated words or phrases")
+        ap.add_argument(f"--exclude-{field}", metavar="TERMS",
+                        help=f"skip listings whose {field} contains one of these comma-separated words or phrases")
+    ap.add_argument("--skip-sites", metavar="SITES",
+                    help="skip listings whose web address contains one of these, for example workday,tesla")
+    ap.add_argument("--include-canada-uk", action="store_true",
+                    help="include listings located only in Canada or the UK, which are skipped by default")
     ap.add_argument("--dry-run", action="store_true", help="do everything except press Submit")
     ap.add_argument("--stop-on-unconfirmed", action="store_true",
                     help="retry the current job first, then stop rather than moving to another unconfirmed application")
@@ -1968,14 +2094,14 @@ def main():
 
     jobs = fetch_jobs()
     state = load_state()
-    todo = [j for j in jobs if j["url"] not in state]
+    # Filter before --recent removes duplicate roles, so it keeps a matching one.
+    todo = [j for j in jobs if j["url"] not in state and job_allowed(j, args)]
     if args.recent:
         seen_roles = {(r["company"].casefold(), r["title"].casefold()) for r in state.values()}
         recent_jobs = []
         for job in sorted(todo, key=lambda item: item["age"] != "0d"):
             role = (job["company"].casefold(), job["title"].casefold())
-            if (job["age"] in ("0d", "1d", "2d") and role not in seen_roles
-                    and not needs_work_authorization_review(job)):
+            if (job["age"] in ("0d", "1d", "2d") and role not in seen_roles):
                 recent_jobs.append(job)
                 seen_roles.add(role)
         todo = recent_jobs
@@ -1987,32 +2113,26 @@ def main():
             ap.error("the URL is not in the current open listings")
         if state.get(args.url, {}).get("status") in ("applied", "applied?"):
             ap.error("this listing already has a recorded submission attempt")
+    if args.retry_failed:
+        if args.url or args.recent or args.queue:
+            ap.error("--retry-failed cannot be combined with --url, --recent or --queue")
+        todo = [j for j in jobs if j["url"] in state and should_retry(state[j["url"]], args.review_held)]
+        for job in todo:
+            record = state[job["url"]]
+            job["retry_existing_login"] = record.get("last_status", record.get("status")) in {
+                "account_signin_required", "consent_required"}
     if args.queue:
         if args.url or args.recent:
             ap.error('--queue cannot be combined with --url or --recent')
         live = {j['url']: j for j in jobs}
         todo = []
         held = 0
-        for job in json.loads(Path(args.queue).read_text(encoding='utf-8')):
+        for job in json.loads(Path(args.queue).read_text(encoding='utf-8-sig')):
             if job['url'] not in live:
                 continue
             record = state.get(job['url'], {})
-            status = record.get('status')
-            last_status = record.get('last_status', status)
-            if status in ('applied', 'already_applied', 'applied?'):
-                held += 1
-                continue
-            if status == 'retry_pending':
-                retryable = (last_status in REVISITABLE_STATUSES
-                             or retryable_autofill_intercept(last_status)
-                             or retryable_transient_error(last_status))
-            else:
-                retryable = (status is None or status in REVISITABLE_STATUSES
-                             or retryable_autofill_intercept(status)
-                             or retryable_transient_error(status))
-            if retryable or (args.review_held and last_status in {
-                    'captcha_required', 'consent_required', 'email_verification_required', 'account_signin_required',
-                    'portal_access_denied'}):
+            if should_retry(record, args.review_held):
+                last_status = record.get('last_status', record.get('status'))
                 live[job['url']]['retry_existing_login'] = last_status in {'account_signin_required','consent_required'}
                 todo.append(live[job['url']])
             else:
@@ -2023,10 +2143,12 @@ def main():
                 held += 1
         if held:
             print(f"    Holding {held} confirmed, uncertain, CAPTCHA, consent, or answer-blocked listing(s) from the queue")
-    print(f"{len(jobs)} open jobs found, {len(todo)} not yet processed")
+    if args.queue or args.retry_failed:
+        todo = [j for j in todo if job_allowed(j, args)]
+    print(f"{len(jobs)} open jobs found, {len(todo)} selected")
     if args.mode == "list":
         for j in todo[:50]:
-            print(f"- [{j['section'][:12]}] {j['company']} | {j['title']} | {j['url'][:70]}")
+            print(f"- [{j['section'][:12]}] {j['company']} | {j['title']} | {j['location'][:60]} | {j['url'][:70]}")
         return
 
     missing_config = [key for key, value in {
@@ -2037,6 +2159,13 @@ def main():
         ap.error("candidate.json is missing: " + ", ".join(missing_config) +
                  ". Copy candidate.example.json to candidate.json and fill in your details.")
 
+    try:
+        problems = answer_problems(load_confirmed_answers())
+    except (ValueError, OSError) as exc:
+        ap.error(f"could not read {ANSWERS_FILE}: {exc}")
+    if problems:
+        ap.error(f"fix these answers in {ANSWERS_FILE}: " + "; ".join(problems))
+
     password = os.environ.get("APPLY_PASSWORD") or getpass.getpass("Password for account creation/sign-in: ")
 
     from playwright.sync_api import sync_playwright
@@ -2046,6 +2175,9 @@ def main():
             if port_open():
                 break
             time.sleep(1)
+        if not port_open():
+            sys.exit(f"Chrome did not open debugging port {DEBUG_PORT}. Close every Chrome window that uses the bot "
+                     "profile (including the one opened by setup), then run again.")
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{DEBUG_PORT}")
         ctx = browser.contexts[0]
