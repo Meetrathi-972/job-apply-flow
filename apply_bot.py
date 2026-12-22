@@ -114,15 +114,82 @@ def should_retry(record, review_held=False):
 
 
 def needs_work_authorization_review(job):
-    """Hold listings explicitly located outside the candidate's confirmed U.S. work scope."""
-    location = str(job.get("location", "")).casefold()
-    canada = any(marker in location for marker in (
-        "canada", "toronto, on", "montreal, qc", "vancouver, bc", "calgary, ab",
-    ))
-    uk = bool(re.search(
-        r"\b(?:uk|united kingdom)\b|england|scotland|wales|northern ireland|"
-        r"london|new mills|pontyclun|miskin|dundee|londonderry", location))
-    return canada or uk
+    """Hold listings whose every location is in Canada or the UK (outside the U.S. work scope)."""
+    places = [p.strip() for p in str(job.get("location", "")).split(";") if p.strip()]
+    outside = re.compile(
+        r"\b(?:canada|uk|united kingdom|england|scotland|wales|northern ireland)$|"
+        r"^(?:toronto, on|montreal, qc|vancouver, bc|calgary, ab|london)$", re.I)
+    return bool(places) and all(outside.search(place) for place in places)
+
+
+def filter_terms(value):
+    """Split a comma-separated filter into lowercase terms."""
+    return [term.strip().casefold() for term in (value or "").split(",") if term.strip()]
+
+
+def matches_any(text, terms):
+    """Match whole words or phrases, so "AI" does not match "Maintenance"."""
+    return any(re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text.casefold()) for term in terms)
+
+
+def job_allowed(job, args):
+    """Apply the --title/--location/--company style filters to one listing."""
+    for field in ("title", "location", "company"):
+        wanted = filter_terms(getattr(args, field))
+        blocked = filter_terms(getattr(args, f"exclude_{field}"))
+        if wanted and not matches_any(job[field], wanted):
+            return False
+        if blocked and matches_any(job[field], blocked):
+            return False
+    host = (urlsplit(job["url"]).hostname or "").casefold()
+    if any(site in host for site in filter_terms(args.skip_sites)):
+        return False
+    return args.include_canada_uk or not needs_work_authorization_review(job)
+
+
+ANSWERS_FILE = Path("candidate-confirmed.json")
+ANSWER_TYPES = {
+    "school": str, "highest_completed_degree": str, "gpa": (str, int, float),
+    "current_city": str, "summer_2027_start_date": str,
+    "willing_to_relocate_boston": bool, "currently_holds_opt": bool,
+    "active_interviews_or_offers_affecting_timeline": bool,
+    "listed_export_regions_citizen_or_permanent_resident": bool,
+    "spouse_or_child_government_employment_last_5_years": bool,
+    "tesla_summer_2027_duration_months": int, "tesla_summer_2027_full_time": bool,
+    "tesla_summer_2027_thesis_required": bool,
+}
+
+
+def load_confirmed_answers():
+    """Read the applicant's optional answers; null and blank mean "not answered"."""
+    if not ANSWERS_FILE.exists():
+        return {}
+    data = json.loads(ANSWERS_FILE.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("expected a JSON object")
+    return {key: value for key, value in data.items()
+            if value is not None and not (isinstance(value, str) and not value.strip())}
+
+
+def answer_problems(facts):
+    """Describe answers the bot would ignore or misuse."""
+    problems = []
+    for key, value in facts.items():
+        expected = ANSWER_TYPES.get(key)
+        if expected is None:
+            problems.append(f"{key}: unknown setting")
+        elif expected is bool and not isinstance(value, bool):
+            problems.append(f"{key}: use true, false or null without quotes")
+        elif expected is not bool and (isinstance(value, bool) or not isinstance(value, expected)):
+            problems.append(f"{key}: use " + ("a whole number" if expected is int else "text in quotes"))
+        elif key == "tesla_summer_2027_duration_months" and not 1 <= value <= 7:
+            problems.append(f"{key}: use 1 to 7 (7 means 7 or more)")
+        elif key == "summer_2027_start_date":
+            try:
+                date.fromisoformat(value)
+            except ValueError:
+                problems.append(f"{key}: use YYYY-MM-DD, for example 2027-05-24")
+    return problems
 # ----------------------------------------------------------------------------
 
 
@@ -171,8 +238,11 @@ def fetch_jobs():
                      if "simplify.jobs" not in h]
             if not links:
                 continue
+            # Multi-location cells use <br> inside <details>; keep them separate.
+            places = re.sub(r"<summary>.*?</summary>", "", tds[2], flags=re.S)
+            places = re.split(r"<br\s*/?>", places)
             jobs.append(dict(section=sec, company=company, title=strip(tds[1]),
-                             location=strip(tds[2]), age=strip(tds[4]), url=links[0]))
+                             location="; ".join(p for p in map(strip, places) if p), age=strip(tds[4]), url=links[0]))
     return jobs
 
 
@@ -1325,6 +1395,7 @@ def set_current_city(frame, current_city):
 
 
 def apply_confirmed_answers(page):
+    facts = load_confirmed_answers()
     # Listings in this workflow come from SimplifyJobs, not employee referrals.
     source = page.get_by_role('combobox', name=re.compile(
         r'^how did you hear about this (?:job|opportunity)\??$', re.I))
@@ -1365,15 +1436,13 @@ def apply_confirmed_answers(page):
                     if detail.count() == 1 and not detail.first.input_value().strip():
                         detail.first.fill('SimplifyJobs Summer2027-Internships on GitHub')
                 if (re.search(r'are you a national, citizen, or permanent resident of', prompt, re.I)
-                        and json.loads(Path('candidate-confirmed.json').read_text(encoding='utf-8-sig')).get(
+                        and facts.get(
                             'listed_export_regions_citizen_or_permanent_resident') is False):
                     no = frame.locator(f'input[type="radio"][name="{name}"][value="No"]')
                     if no.count() and not no.first.is_checked():
                         no.first.check(force=True)
         except Exception:
             continue
-    facts_path = Path('candidate-confirmed.json')
-    facts = json.loads(facts_path.read_text(encoding='utf-8-sig')) if facts_path.exists() else {}
     set_tesla_availability(page, facts)
     confirmed_start = str(facts.get('summer_2027_start_date', '')).strip()
     if confirmed_start.startswith('2027-05-') and urlsplit(page.url).hostname == 'job-boards.greenhouse.io':
@@ -1999,6 +2068,15 @@ def main():
     ap.add_argument("--retry-failed", action="store_true",
                     help="retry safely retryable failures recorded in applied.json (normal runs skip them)")
     ap.add_argument("--review-held", action="store_true", help="with --queue or --retry-failed, also recheck CAPTCHA, consent and verification holds")
+    for field in ("title", "location", "company"):
+        ap.add_argument(f"--{field}", metavar="TERMS",
+                        help=f"only listings whose {field} contains one of these comma-separated words or phrases")
+        ap.add_argument(f"--exclude-{field}", metavar="TERMS",
+                        help=f"skip listings whose {field} contains one of these comma-separated words or phrases")
+    ap.add_argument("--skip-sites", metavar="SITES",
+                    help="skip listings whose web address contains one of these, for example workday,tesla")
+    ap.add_argument("--include-canada-uk", action="store_true",
+                    help="include listings located only in Canada or the UK, which are skipped by default")
     ap.add_argument("--dry-run", action="store_true", help="do everything except press Submit")
     ap.add_argument("--stop-on-unconfirmed", action="store_true",
                     help="retry the current job first, then stop rather than moving to another unconfirmed application")
@@ -2016,14 +2094,14 @@ def main():
 
     jobs = fetch_jobs()
     state = load_state()
-    todo = [j for j in jobs if j["url"] not in state]
+    # Filter before --recent removes duplicate roles, so it keeps a matching one.
+    todo = [j for j in jobs if j["url"] not in state and job_allowed(j, args)]
     if args.recent:
         seen_roles = {(r["company"].casefold(), r["title"].casefold()) for r in state.values()}
         recent_jobs = []
         for job in sorted(todo, key=lambda item: item["age"] != "0d"):
             role = (job["company"].casefold(), job["title"].casefold())
-            if (job["age"] in ("0d", "1d", "2d") and role not in seen_roles
-                    and not needs_work_authorization_review(job)):
+            if (job["age"] in ("0d", "1d", "2d") and role not in seen_roles):
                 recent_jobs.append(job)
                 seen_roles.add(role)
         todo = recent_jobs
@@ -2065,10 +2143,12 @@ def main():
                 held += 1
         if held:
             print(f"    Holding {held} confirmed, uncertain, CAPTCHA, consent, or answer-blocked listing(s) from the queue")
-    print(f"{len(jobs)} open jobs found, {len(todo)} not yet processed")
+    if args.queue or args.retry_failed:
+        todo = [j for j in todo if job_allowed(j, args)]
+    print(f"{len(jobs)} open jobs found, {len(todo)} selected")
     if args.mode == "list":
         for j in todo[:50]:
-            print(f"- [{j['section'][:12]}] {j['company']} | {j['title']} | {j['url'][:70]}")
+            print(f"- [{j['section'][:12]}] {j['company']} | {j['title']} | {j['location'][:60]} | {j['url'][:70]}")
         return
 
     missing_config = [key for key, value in {
@@ -2078,6 +2158,13 @@ def main():
     if missing_config:
         ap.error("candidate.json is missing: " + ", ".join(missing_config) +
                  ". Copy candidate.example.json to candidate.json and fill in your details.")
+
+    try:
+        problems = answer_problems(load_confirmed_answers())
+    except (ValueError, OSError) as exc:
+        ap.error(f"could not read {ANSWERS_FILE}: {exc}")
+    if problems:
+        ap.error(f"fix these answers in {ANSWERS_FILE}: " + "; ".join(problems))
 
     password = os.environ.get("APPLY_PASSWORD") or getpass.getpass("Password for account creation/sign-in: ")
 
